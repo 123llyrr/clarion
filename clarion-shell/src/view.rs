@@ -2762,6 +2762,43 @@ impl ShellView {
         .into_any_element()
     }
 
+    /// Rows for the reusable `[Desktop Action ...]` entries of one app.
+    fn dock_menu_action_rows(
+        &self,
+        app_id: &str,
+        actions: &[clarion_launcher::catalog::DesktopAction],
+        p: Palette,
+    ) -> Vec<AnyElement> {
+        actions
+            .iter()
+            .enumerate()
+            .map(|(index, action)| {
+                let leading = action
+                    .icon_path
+                    .clone()
+                    .map(|path| self.icon(Some(path), 16., p))
+                    .unwrap_or_else(|| {
+                        self.menu_glyph(
+                            "application-x-executable-symbolic",
+                            "generic-application",
+                            16.,
+                            p,
+                        )
+                    });
+                self.dock_menu_row(
+                    format!("dock-action-{app_id}-{index}"),
+                    action.name.clone(),
+                    Action::RunDesktopEntry {
+                        app: app_id.to_owned(),
+                        action: action.id.clone(),
+                    },
+                    Some(leading),
+                    p,
+                )
+            })
+            .collect()
+    }
+
     /// A menu action's leading glyph: the desktop theme's symbolic icon first,
     /// then the bundled asset named by `fallback` (a stem without extension).
     fn menu_glyph(&self, symbol: &str, fallback: &str, size: f32, p: Palette) -> AnyElement {
@@ -2800,6 +2837,11 @@ impl ShellView {
                 Some(self.icon(app.icon.clone(), 16., p)),
                 p,
             ));
+            if let Some(entry) = host.catalog.get(id) {
+                for action_row in self.dock_menu_action_rows(id, &entry.actions, p) {
+                    row = row.child(action_row);
+                }
+            }
             if !app.windows.is_empty() {
                 row = row.child(self.dock_menu_row(
                     "kill-app",
@@ -2852,6 +2894,9 @@ impl ShellView {
                     Some(self.menu_glyph("pinned-symbolic", "menu-check", 16., p)),
                     p,
                 ));
+            for action_row in self.dock_menu_action_rows(id, &app.actions, p) {
+                row = row.child(action_row);
+            }
         }
         row.into_any_element()
     }

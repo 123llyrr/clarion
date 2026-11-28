@@ -765,6 +765,10 @@ impl LayoutElement for Mapped {
         })
     }
 
+    fn focus_timestamp(&self) -> Option<std::time::Duration> {
+        self.get_focus_timestamp()
+    }
+
     fn id(&self) -> &Self::Id {
         &self.window
     }

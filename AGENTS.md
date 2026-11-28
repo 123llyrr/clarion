@@ -65,6 +65,10 @@ sha256sum ~/.local/lib/clarion-shell/current/bin/clarion-shell
   CPU、内存、系统、内核、磁盘由 `system_info` 在 system worker 启动时读取一次，挂在
   `SystemSnapshot.facts` 上随心跳进入 `ViewState.system`。
 - `clarion-shell/src/desktop.rs`：桌面图标网格、右键菜单、重命名/新建/移入废纸篓、壁纸。
+  图标可拖动重排（多选整组拖动），顺序存在 `~/.config/clarion/desktop-positions.json`，
+  右键「自动整理」恢复默认排序；拖到文件夹上会移入该文件夹。文件拖拽走原生 DnD：
+  可拖到其它应用，从外部拖入则复制到桌面或指针下的文件夹。桌面位置文件刻意不在
+  桌面目录内，旧的 `desktop-layout.json` 永不改写。
   快速查看（`super-y` 与右键「快速查看」）交给 GNOME Sushi（`backend::Command::PreviewFile`
   启动 `org.gnome.NautilusPreviewer.desktop`），shell 不再画自己的大预览面板；打开或预览
   失败通过 `notify-send` 走系统通知，只有通知本身不可用才回退到 shell 的错误横幅。
@@ -121,7 +125,9 @@ sha256sum ~/.local/lib/clarion-shell/current/bin/clarion-shell
 - `clarion-launcher/`：无 GPUI/Wayland 依赖的纯逻辑层——`search.rs`（评分阶梯、
   `AppOrder`）、`session.rs`（模式/工具/覆盖/斜杠路由）、`commands.rs`（38 条斜杠/
   动作命令，其中 18 条 `CommandKind::Action`）、`usage.rs`（启动历史）。新逻辑能在这里
-  单测就不要写进 shell。
+  单测就不要写进 shell。`catalog.rs` 解析 `.desktop` 的 `Actions=`/`[Desktop Action …]`
+  到 `DesktopApp.actions`（Dock 右键菜单展示）；`launch.rs::launch_desktop_action`
+  展开 Exec 字段码后以 argv 直接启动，不经过 shell。
 - 动作目录（P2 第一批）：`commands.rs` 里新增系统动作（`system.lock`/`logout`/
   `suspend`/`reboot`/`shutdown`）、shell 面板（截图/通知中心/最近内容/控制中心）与设置
   开关（启动台呈现、壁纸、减少动效、Dock 自动隐藏）。可执行白名单在

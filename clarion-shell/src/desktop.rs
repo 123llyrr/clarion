@@ -2,8 +2,8 @@
 //! Native desktop files and wallpaper. Filesystem scans, image decoding and file
 //! operations run on a bounded worker; rendering uses only immutable snapshots.
 //! The former per-output desktop layout files are intentionally never rewritten.
-use std::collections::{BTreeSet, HashMap};
-use std::ffi::CString;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::ffi::{CString, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Cursor, Read, Write};
 use std::os::unix::ffi::OsStrExt;
@@ -29,6 +29,9 @@ const MAX_ENTRIES: usize = 500;
 const MAX_VISITED: usize = 4096;
 const MAX_IMAGE_BYTES: u64 = 64 * 1024 * 1024;
 const CONFIG_LIMIT: u64 = 65536;
+/// Custom desktop icon positions, keyed by directory, live beside the Shell's
+/// other preferences rather than inside the user's desktop folder.
+const DESKTOP_ORDER_FILE: &str = "desktop-positions.json";
 const MAX_OPEN_SELECTION: usize = 16;
 const DESKTOP_MARGIN: f32 = 16.;
 const DESKTOP_CELL_WIDTH: f32 = 112.;
@@ -133,6 +136,16 @@ enum Work {
         name: String,
     },
     Trash(Vec<PathBuf>),
+    SetOrder(Vec<String>),
+    AutoArrange,
+    MoveInto {
+        paths: Vec<PathBuf>,
+        target: PathBuf,
+    },
+    CopyInto {
+        paths: Vec<PathBuf>,
+        target: PathBuf,
+    },
     Wallpaper(PathBuf),
 }
 enum Update {
@@ -213,6 +226,19 @@ impl DesktopGrid {
 
     fn contains(&self, position: Point<Pixels>) -> bool {
         Bounds::new(self.origin, size(px(self.width), px(self.height))).contains(&position)
+    }
+
+    /// Grid slot under a content-local point, clamped to `0..=count`. Columns
+    /// run right to left and rows top to bottom, matching [`Self::cell`].
+    fn drop_index(&self, local: Point<Pixels>, count: usize) -> usize {
+        let x = f32::from(local.x).clamp(0., self.width.max(1.) - 0.5);
+        let y = f32::from(local.y).clamp(0., self.content_height().max(1.) - 0.5);
+        let column = ((self.width - x) / self.cell_width.max(1.)).floor().max(0.) as usize;
+        let row = (y / DESKTOP_CELL_HEIGHT).floor().max(0.) as usize;
+        let index = column
+            .saturating_mul(self.rows)
+            .saturating_add(row.min(self.rows.saturating_sub(1)));
+        index.min(count)
     }
 
     fn neighbor(&self, current: usize, count: usize, direction: SelectionDirection) -> usize {
@@ -313,6 +339,37 @@ fn label_width_fn(text: &str, window: &Window) -> f32 {
     )
 }
 
+#[derive(Clone)]
+struct DesktopDrag {
+    path: PathBuf,
+}
+
+/// The in-process follow element for a desktop file drag. A native drag is
+/// routed by the compositor, so the preview is empty and the compositor paints
+/// the file icon instead.
+struct DesktopDragPreview {
+    path: PathBuf,
+    is_dir: bool,
+    tags: Vec<String>,
+    hidden: bool,
+}
+
+impl Render for DesktopDragPreview {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        if self.hidden {
+            div().size(px(0.)).into_any_element()
+        } else {
+            crate::file_icons::icon(
+                Some(&self.path),
+                self.is_dir,
+                &self.tags,
+                DESKTOP_ICON_SIZE,
+                0.,
+            )
+        }
+    }
+}
+
 pub struct DesktopView {
     output: String,
     actions: Sender<DesktopAction>,
@@ -352,6 +409,10 @@ pub struct DesktopView {
     scroll: ScrollHandle,
     reserved_edges: [f32; 4],
     appearance: SurfaceAppearance,
+    /// Folder highlighted while a file drag hovers it.
+    drop_target: Option<PathBuf>,
+    /// Insertion slot shown while an internal desktop drag hovers the grid.
+    drop_slot: Option<usize>,
 }
 
 impl DesktopView {
@@ -506,6 +567,8 @@ impl DesktopView {
             scroll: ScrollHandle::new(),
             reserved_edges: [28., 78., 0., 0.],
             appearance,
+            drop_target: None,
+            drop_slot: None,
         }
     }
 
@@ -998,6 +1061,168 @@ impl DesktopView {
         cx.notify();
     }
 
+    /// Files carried by a drag that starts on `pressed`. A selected item
+    /// drags the whole selection; an unselected one drags only itself.
+    fn drag_paths(&self, pressed: &Path) -> Vec<PathBuf> {
+        if self.selected_many.contains(pressed) && self.selected_many.len() > 1 {
+            self.entries
+                .iter()
+                .filter(|entry| self.selected_many.contains(&entry.path))
+                .map(|entry| entry.path.clone())
+                .collect()
+        } else {
+            vec![pressed.to_path_buf()]
+        }
+    }
+
+    fn drag_icon_info(&self, pressed: &Path) -> (PathBuf, bool, Vec<String>) {
+        self.entries
+            .iter()
+            .find(|entry| entry.path == pressed)
+            .map(|entry| {
+                (
+                    entry.path.clone(),
+                    entry.kind == EntryKind::Directory,
+                    entry.tags.clone(),
+                )
+            })
+            .unwrap_or_else(|| {
+                (
+                    pressed.to_path_buf(),
+                    pressed.is_dir(),
+                    crate::file_icons::tags(pressed),
+                )
+            })
+    }
+
+    /// Where a drop at `position` would land: a folder target first, then an
+    /// insertion slot for items dragged out of this desktop. `None, None`
+    /// means the drop lands on the desktop background from another app.
+    fn drag_drop_plan(
+        &self,
+        position: Point<Pixels>,
+        window: &Window,
+        paths: &[PathBuf],
+    ) -> (Option<PathBuf>, Option<usize>) {
+        let grid = self.grid(window);
+        let local = grid.local_position(position, self.scroll.offset());
+        for (index, entry) in self.entries.iter().enumerate() {
+            if entry.kind != EntryKind::Directory
+                || paths.iter().any(|path| path == &entry.path)
+            {
+                continue;
+            }
+            let tile = grid.tile(index + usize::from(self.new_folder));
+            if tile.contains(&local) {
+                return (Some(entry.path.clone()), None);
+            }
+        }
+        let internal = !paths.is_empty()
+            && paths
+                .iter()
+                .all(|path| path.parent() == self.directory.as_deref());
+        if !internal {
+            return (None, None);
+        }
+        let inside = f32::from(local.x) >= 0.
+            && f32::from(local.y) >= 0.
+            && f32::from(local.x) <= grid.width
+            && f32::from(local.y) <= grid.content_height();
+        if !inside {
+            return (None, None);
+        }
+        let offset = usize::from(self.new_folder);
+        let slot = grid.drop_index(local, self.entries.len() + offset);
+        (None, Some(slot.saturating_sub(offset).min(self.entries.len())))
+    }
+
+    /// Reorder the grid after an internal drop. The worker persists the new
+    /// order so it survives the next scan and restart.
+    fn reorder_drop(&mut self, paths: &[PathBuf], slot: usize, cx: &mut Context<Self>) {
+        let dragged: HashSet<PathBuf> = paths.iter().cloned().collect();
+        let before = self.entries[..slot.min(self.entries.len())]
+            .iter()
+            .filter(|entry| !dragged.contains(&entry.path))
+            .count();
+        let mut reordered: Vec<DesktopEntry> = self
+            .entries
+            .iter()
+            .filter(|entry| !dragged.contains(&entry.path))
+            .cloned()
+            .collect();
+        let moving: Vec<DesktopEntry> = self
+            .entries
+            .iter()
+            .filter(|entry| dragged.contains(&entry.path))
+            .cloned()
+            .collect();
+        for (insert, entry) in (before.min(reordered.len())..).zip(moving) {
+            reordered.insert(insert, entry);
+        }
+        if reordered
+            .iter()
+            .map(|entry| &entry.path)
+            .eq(self.entries.iter().map(|entry| &entry.path))
+        {
+            return;
+        }
+        let order: Vec<String> = reordered.iter().map(|entry| entry.name.clone()).collect();
+        self.entries = reordered;
+        self.enqueue(Work::SetOrder(order), cx);
+    }
+
+    /// A compositor file drop, either from another application or from this
+    /// desktop's own native drag returning.
+    fn drop_paths(&mut self, paths: &[PathBuf], window: &Window, cx: &mut Context<Self>) {
+        let target_folder = self.drop_target.clone();
+        let slot = self.drop_slot;
+        self.drop_target = None;
+        self.drop_slot = None;
+        if self.preview || paths.is_empty() {
+            cx.notify();
+            return;
+        }
+        let Some(directory) = self.directory.clone() else {
+            cx.notify();
+            return;
+        };
+        let position = window.mouse_position();
+        let (folder, planned_slot) = self.drag_drop_plan(position, window, paths);
+        let folder = folder.or(target_folder);
+        let slot = planned_slot.or(slot);
+        let internal = paths
+            .iter()
+            .all(|path| path.parent() == Some(directory.as_path()));
+        if internal {
+            if let Some(target) = folder.filter(|target| target != &directory) {
+                self.enqueue(
+                    Work::MoveInto {
+                        paths: paths.to_vec(),
+                        target,
+                    },
+                    cx,
+                );
+            } else if let Some(slot) = slot {
+                self.reorder_drop(paths, slot, cx);
+            }
+        } else {
+            self.enqueue(
+                Work::CopyInto {
+                    paths: paths.to_vec(),
+                    target: folder.unwrap_or(directory),
+                },
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    /// Reset the icon order to the default directory-first alphabetical grid.
+    pub fn auto_arrange(&mut self, cx: &mut Context<Self>) {
+        self.close_menu(cx);
+        self.enqueue(Work::AutoArrange, cx);
+    }
+
     /// The desktop window has no compositor frost region of its own; the
     /// inline editor therefore borrows the context menu's tint and rules so the
     /// two controls read as one material.
@@ -1044,6 +1269,10 @@ impl Focusable for DesktopView {
 
 impl Render for DesktopView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !cx.has_active_drag() {
+            self.drop_target = None;
+            self.drop_slot = None;
+        }
         let viewport = window.viewport_size();
         let width = f32::from(viewport.width);
         let height = f32::from(viewport.height);
@@ -1146,6 +1375,48 @@ impl Render for DesktopView {
                     }
                 }),
             )
+            .on_drag_move::<gpui::ExternalPaths>(
+                cx.listener(
+                    |this, event: &gpui::DragMoveEvent<gpui::ExternalPaths>, window, cx| {
+                        let paths = event.drag(cx).paths().to_vec();
+                        let (target, slot) =
+                            this.drag_drop_plan(event.event.position, window, &paths);
+                        if this.drop_target != target || this.drop_slot != slot {
+                            this.drop_target = target;
+                            this.drop_slot = slot;
+                            cx.notify();
+                        }
+                    },
+                ),
+            )
+            .on_drop::<gpui::ExternalPaths>(cx.listener(
+                |this, paths: &gpui::ExternalPaths, window, cx| {
+                    this.drop_paths(paths.paths(), window, cx);
+                },
+            ))
+            // A drag that started on this window keeps its in-process
+            // `DesktopDrag` value even when the compositor routes the drop
+            // back here, so the same surface needs these handlers too.
+            .on_drag_move::<DesktopDrag>(
+                cx.listener(
+                    |this, event: &gpui::DragMoveEvent<DesktopDrag>, window, cx| {
+                        let paths = this.drag_paths(&event.drag(cx).path);
+                        let (target, slot) =
+                            this.drag_drop_plan(event.event.position, window, &paths);
+                        if this.drop_target != target || this.drop_slot != slot {
+                            this.drop_target = target;
+                            this.drop_slot = slot;
+                            cx.notify();
+                        }
+                    },
+                ),
+            )
+            .on_drop::<DesktopDrag>(cx.listener(
+                |this, drag: &DesktopDrag, window, cx| {
+                    let paths = this.drag_paths(&drag.path);
+                    this.drop_paths(&paths, window, cx);
+                },
+            ))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|this, event: &MouseDownEvent, window, cx| {
@@ -1182,6 +1453,7 @@ impl Render for DesktopView {
             self.labels.clear();
         }
         let slot_offset = usize::from(self.new_folder);
+        let drag_view = cx.entity();
         let mut content = div().relative().w_full().h(px(layout.content_height()));
         if let Some(marquee) = self.marquee.as_ref().filter(|marquee| marquee.visible()) {
             let bounds = marquee.bounds();
@@ -1215,9 +1487,25 @@ impl Render for DesktopView {
                     .child(self.edit_field(self.input.read(cx).focused(window))),
             );
         }
+        if let Some(slot) = self.drop_slot {
+            let cell = layout.cell(slot + slot_offset);
+            content = content.child(
+                div()
+                    .absolute()
+                    .left(cell.left() - px(2.))
+                    .top(cell.top())
+                    .w(px(3.))
+                    .h(px(DESKTOP_CELL_HEIGHT - 4.))
+                    .rounded(px(2.))
+                    .bg(rgba(0x92bfffdd)),
+            );
+        }
         for (index, entry) in self.entries.iter().enumerate() {
             let path = entry.path.clone();
+            let drag_path = path.clone();
+            let click_path = path.clone();
             let context_path = path.clone();
+            let drag_view = drag_view.clone();
             let selected = self.selected_many.contains(&path);
             let editing = self.rename.as_ref() == Some(&path);
             let bounds = layout.tile(index + slot_offset);
@@ -1246,7 +1534,9 @@ impl Render for DesktopView {
                     div()
                         .size(px(DESKTOP_ICON_SIZE))
                         .rounded(px(7.))
-                        .bg(if selected {
+                        .bg(if self.drop_target.as_ref() == Some(&path) {
+                            rgba(0x3d8bfd99)
+                        } else if selected {
                             rgba(0x6387ad66)
                         } else {
                             rgba(0xffffff00)
@@ -1283,6 +1573,13 @@ impl Render for DesktopView {
                             this.selection_anchor = this.selected.clone();
                         } else if event.modifiers.shift {
                             this.select_range(index);
+                        } else if this.selected_many.contains(&path)
+                            && this.selected_many.len() > 1
+                        {
+                            // Keep the group so dragging one selected tile
+                            // carries the whole selection.
+                            this.selected = Some(path.clone());
+                            this.selection_anchor = Some(path.clone());
                         } else {
                             this.selected = Some(path.clone());
                             this.selection_anchor = Some(path.clone());
@@ -1315,6 +1612,56 @@ impl Render for DesktopView {
                         this.open_menu(event.position, window, cx);
                     }),
                 );
+            if !editing {
+                icon = icon
+                    .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                    let modifiers = event.modifiers();
+                    if !modifiers.platform
+                        && !modifiers.control
+                        && !modifiers.shift
+                        && this.selected_many.len() > 1
+                        && this.selected_many.contains(&click_path)
+                    {
+                        // A plain click without dragging collapses a group
+                        // selection to the clicked tile.
+                        this.selected = Some(click_path.clone());
+                        this.selection_anchor = Some(click_path.clone());
+                        this.selected_many = [click_path.clone()].into();
+                        cx.notify();
+                    }
+                }))
+                .on_drag(
+                    DesktopDrag { path: drag_path },
+                    move |drag, _offset, window, cx| {
+                        let (paths, icon_path, is_dir, tags, preview) =
+                            drag_view.read_with(cx, |view, _| {
+                                let (icon_path, is_dir, tags) =
+                                    view.drag_icon_info(&drag.path);
+                                (
+                                    view.drag_paths(&drag.path),
+                                    icon_path,
+                                    is_dir,
+                                    tags,
+                                    view.preview,
+                                )
+                            });
+                        let icon =
+                            crate::file_icons::drag_icon(Some(&icon_path), is_dir, &tags)
+                                .map(|(width, height, rgba)| gpui::FileDragIcon {
+                                    width,
+                                    height,
+                                    rgba,
+                                });
+                        let native = !preview && window.start_file_drag(paths, icon);
+                        cx.new(|_| DesktopDragPreview {
+                            path: icon_path,
+                            is_dir,
+                            tags,
+                            hidden: native,
+                        })
+                    },
+                );
+            }
             if editing {
                 icon = icon.child(self.edit_field(self.input.read(cx).focused(window)));
             } else {
@@ -1828,6 +2175,203 @@ fn rename_entry(directory: &Path, path: &Path, name: &str) -> Result<()> {
     Ok(())
 }
 
+fn desktop_order_path(environment: &HashMap<String, String>) -> Result<PathBuf> {
+    Ok(crate::preferences::config_directory(environment)?.join(DESKTOP_ORDER_FILE))
+}
+
+fn desktop_order_key(directory: &Path) -> String {
+    directory.to_string_lossy().into_owned()
+}
+
+/// Load the saved icon order for one desktop directory. Missing or damaged
+/// files simply mean "use the default sort".
+fn load_desktop_order(environment: &HashMap<String, String>, directory: &Path) -> Vec<String> {
+    let Ok(file) = desktop_order_path(environment) else {
+        return Vec::new();
+    };
+    let Ok(bytes) = read_regular(&file, CONFIG_LIMIT) else {
+        return Vec::new();
+    };
+    let Ok(json) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return Vec::new();
+    };
+    json.get("directories")
+        .and_then(|directories| directories.get(desktop_order_key(directory)))
+        .and_then(serde_json::Value::as_array)
+        .map(|entries| {
+            entries
+                .iter()
+                .filter_map(|entry| entry.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn save_desktop_order(
+    environment: &HashMap<String, String>,
+    directory: &Path,
+    order: &[String],
+) -> Result<()> {
+    let config = crate::preferences::config_directory(environment)?;
+    let file = config.join(DESKTOP_ORDER_FILE);
+    let mut json = match read_regular(&file, CONFIG_LIMIT) {
+        Ok(bytes) => serde_json::from_slice::<serde_json::Value>(&bytes)
+            .ok()
+            .filter(serde_json::Value::is_object)
+            .unwrap_or_else(|| serde_json::json!({})),
+        Err(error)
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            serde_json::json!({})
+        }
+        Err(error) => return Err(error),
+    };
+    let object = json.as_object_mut().context("桌面位置配置格式无效")?;
+    object.insert("version".into(), 1.into());
+    let directories = object
+        .entry("directories")
+        .or_insert_with(|| serde_json::json!({}));
+    if !directories.is_object() {
+        *directories = serde_json::json!({});
+    }
+    let directories = directories
+        .as_object_mut()
+        .context("桌面位置目录格式无效")?;
+    let key = desktop_order_key(directory);
+    if order.is_empty() {
+        directories.remove(&key);
+    } else {
+        let mut seen = HashSet::new();
+        let entries: Vec<serde_json::Value> = order
+            .iter()
+            .filter(|name| seen.insert((*name).clone()))
+            .cloned()
+            .map(serde_json::Value::String)
+            .collect();
+        directories.insert(key, serde_json::Value::Array(entries));
+    }
+    fs::create_dir_all(&config)?;
+    let mut temp = tempfile::NamedTempFile::new_in(&config)?;
+    temp.as_file()
+        .set_permissions(fs::Permissions::from_mode(0o600))?;
+    serde_json::to_writer(&mut temp, &json)?;
+    temp.write_all(b"\n")?;
+    temp.as_file().sync_all()?;
+    temp.persist(file)?;
+    File::open(&config)?.sync_all()?;
+    Ok(())
+}
+
+/// Keep saved positions first, then append every file the order does not know
+/// about in the regular directory-first alphabetical order.
+fn apply_desktop_order(entries: &mut [DesktopEntry], order: &[String]) {
+    if order.is_empty() {
+        return;
+    }
+    let rank: HashMap<&str, usize> = order
+        .iter()
+        .enumerate()
+        .map(|(index, name)| (name.as_str(), index))
+        .collect();
+    entries.sort_by_key(|entry| {
+        let positioned = rank.get(entry.name.as_str()).copied();
+        (
+            positioned.is_none(),
+            positioned.unwrap_or(usize::MAX),
+            entry.kind != EntryKind::Directory,
+            entry.name.to_lowercase(),
+            entry.path.clone(),
+        )
+    });
+}
+
+fn path_is_taken(path: &Path) -> bool {
+    match fs::symlink_metadata(path) {
+        Ok(_) => true,
+        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
+fn unique_destination(target: &Path, name: &std::ffi::OsStr) -> Result<PathBuf> {
+    let candidate = target.join(name);
+    if !path_is_taken(&candidate) {
+        return Ok(candidate);
+    }
+    let path = Path::new(name);
+    let stem = path.file_stem().unwrap_or(name);
+    let extension = path.extension();
+    for index in 2..1000 {
+        let mut unique = OsString::from(stem);
+        unique.push(format!(" ({index})"));
+        if let Some(extension) = extension {
+            unique.push(".");
+            unique.push(extension);
+        }
+        let candidate = target.join(&unique);
+        if !path_is_taken(&candidate) {
+            return Ok(candidate);
+        }
+    }
+    anyhow::bail!("目标文件夹中同名项目过多")
+}
+
+/// Move desktop items into a folder. Used when a desktop drag lands on a
+/// folder tile; the source must stay inside the desktop directory.
+fn move_into(directory: &Path, paths: &[PathBuf], target: &Path) -> Result<()> {
+    anyhow::ensure!(target.is_dir(), "目标不是文件夹");
+    let target_canonical = target.canonicalize().context("无法定位目标文件夹")?;
+    for path in paths {
+        validate_source(directory, path)?;
+        let source_canonical = path.canonicalize().context("无法定位要移动的项目")?;
+        anyhow::ensure!(
+            !target_canonical.starts_with(&source_canonical),
+            "不能把文件夹移动到它自己里面"
+        );
+        let name = path.file_name().context("路径缺少文件名")?;
+        let destination = unique_destination(target, name)?;
+        fs::rename(path, &destination)
+            .with_context(|| format!("无法移动到 {}", target.display()))?;
+    }
+    Ok(())
+}
+
+/// Copy dropped items into a folder or the desktop. Used for drops that come
+/// from another application.
+fn copy_into(paths: &[PathBuf], target: &Path) -> Result<()> {
+    anyhow::ensure!(target.is_dir(), "目标不是文件夹");
+    let target_canonical = target.canonicalize().context("无法定位目标文件夹")?;
+    for path in paths {
+        let name = path.file_name().context("路径缺少文件名")?;
+        let source_canonical = path.canonicalize().context("无法定位要复制的项目")?;
+        anyhow::ensure!(
+            !target_canonical.starts_with(&source_canonical),
+            "不能把文件夹复制到它自己里面"
+        );
+        let destination = unique_destination(target, name)?;
+        copy_recursive(path, &destination)
+            .with_context(|| format!("无法复制到 {}", target.display()))?;
+    }
+    Ok(())
+}
+
+fn copy_recursive(source: &Path, destination: &Path) -> Result<()> {
+    let metadata = fs::symlink_metadata(source)?;
+    if metadata.file_type().is_symlink() {
+        std::os::unix::fs::symlink(fs::read_link(source)?, destination)?;
+    } else if metadata.is_dir() {
+        fs::create_dir(destination)?;
+        for entry in fs::read_dir(source)? {
+            let entry = entry?;
+            copy_recursive(&entry.path(), &destination.join(entry.file_name()))?;
+        }
+    } else {
+        fs::copy(source, destination)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 fn trash_entry(directory: &Path, path: &Path, environment: &HashMap<String, String>) -> Result<()> {
     trash_entries(directory, &[path.to_path_buf()], environment)
@@ -2008,6 +2552,10 @@ fn worker(
                         Work::Refresh => Ok(()),
                         Work::Rename { path, name } => rename_entry(&directory, &path, &name),
                         Work::Trash(paths) => trash_entries(&directory, &paths, &environment),
+                        Work::SetOrder(order) => save_desktop_order(&environment, &directory, &order),
+                        Work::AutoArrange => save_desktop_order(&environment, &directory, &[]),
+                        Work::MoveInto { paths, target } => move_into(&directory, &paths, &target),
+                        Work::CopyInto { paths, target } => copy_into(&paths, &target),
                         Work::CreateFolder(name) => create_folder(&directory, &name).map(|path| {
                             let _ = updates.send_blocking(Update::Created(path));
                         }),
@@ -2031,10 +2579,12 @@ fn worker(
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
         }
-        let (entries, scan_error) = match scan(&directory) {
+        let (mut entries, scan_error) = match scan(&directory) {
             Ok(entries) => (entries, None),
             Err(error) => (vec![], Some(format!("无法读取桌面文件夹：{error}"))),
         };
+        let order = load_desktop_order(&environment, &directory);
+        apply_desktop_order(&mut entries, &order);
         let (key, image, wallpaper_error) = match wallpaper(&environment, &mut cache) {
             Ok((key, image)) => (key, image, None),
             Err(error) => {
@@ -2078,6 +2628,262 @@ mod tests {
             ),
         ]
         .into()
+    }
+
+    fn test_desktop<'a>(
+        cx: &'a mut TestAppContext,
+        directory: &Path,
+    ) -> (
+        Entity<DesktopView>,
+        &'a mut VisualTestContext,
+        mpsc::Receiver<Work>,
+        async_channel::Receiver<DesktopAction>,
+    ) {
+        let entries = scan(directory).unwrap();
+        let (actions, received_actions) = async_channel::unbounded();
+        let (work, received_work) = mpsc::sync_channel(16);
+        cx.update(|cx| {
+            TextInput::bind_keys(cx);
+            DesktopView::bind_keys(cx);
+        });
+        let (view, visual) = cx.add_window_view(|window, cx| {
+            let input = cx.new(TextInput::new);
+            cx.subscribe(
+                &input,
+                |this: &mut DesktopView, _, QueryChanged(name), cx| {
+                    this.rename_name = name.clone();
+                    cx.notify();
+                },
+            )
+            .detach();
+            let focus = cx.focus_handle();
+            window.focus(&focus);
+            window.activate_window();
+            DesktopView {
+                output: "isolated".into(),
+                actions,
+                preview: false,
+                entries,
+                directory: Some(directory.to_path_buf()),
+                wallpaper: None,
+                selected: None,
+                selected_many: BTreeSet::new(),
+                selection_anchor: None,
+                marquee: None,
+                labels: HashMap::new(),
+                new_folder: false,
+                inspector: None,
+                inspection_generation: 0,
+                menu: None,
+                menu_target: None,
+                menu_window: None,
+                own_window: None,
+                rename: None,
+                rename_name: String::new(),
+                input,
+                focus,
+                last_notice: None,
+                busy: false,
+                work,
+                alive: Arc::new(AtomicBool::new(true)),
+                scroll: ScrollHandle::new(),
+                reserved_edges: [0.; 4],
+                appearance: Default::default(),
+                drop_target: None,
+                drop_slot: None,
+            }
+        });
+        (view, visual, received_work, received_actions)
+    }
+
+    #[test]
+    fn custom_icon_positions_roundtrip_and_auto_arrange_clears_them() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("Desktop");
+        fs::create_dir(&directory).unwrap();
+        for name in ["a.txt", "b.txt"] {
+            fs::write(directory.join(name), b"").unwrap();
+        }
+        fs::create_dir(directory.join("Folder")).unwrap();
+        let environment = env(root.path());
+        save_desktop_order(
+            &environment,
+            &directory,
+            &["b.txt".into(), "Folder".into()],
+        )
+        .unwrap();
+        let order = load_desktop_order(&environment, &directory);
+        assert_eq!(order, vec!["b.txt".to_string(), "Folder".to_string()]);
+        let mut entries = scan(&directory).unwrap();
+        apply_desktop_order(&mut entries, &order);
+        let names: Vec<_> = entries.iter().map(|entry| entry.name.as_str()).collect();
+        assert_eq!(names, vec!["b.txt", "Folder", "a.txt"]);
+
+        // Auto-arrange is the same file with no entry for this directory.
+        save_desktop_order(&environment, &directory, &[]).unwrap();
+        assert!(load_desktop_order(&environment, &directory).is_empty());
+        let mut entries = scan(&directory).unwrap();
+        apply_desktop_order(&mut entries, &[]);
+        let names: Vec<_> = entries.iter().map(|entry| entry.name.as_str()).collect();
+        assert_eq!(names, vec!["Folder", "a.txt", "b.txt"]);
+    }
+
+    #[test]
+    fn moving_and_copying_into_folders_is_collision_safe() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("Desktop");
+        fs::create_dir(&directory).unwrap();
+        let folder = directory.join("Folder");
+        fs::create_dir(&folder).unwrap();
+        fs::write(directory.join("note.txt"), b"note").unwrap();
+
+        move_into(&directory, &[directory.join("note.txt")], &folder).unwrap();
+        assert!(folder.join("note.txt").exists());
+        fs::write(directory.join("note.txt"), b"again").unwrap();
+        move_into(&directory, &[directory.join("note.txt")], &folder).unwrap();
+        assert!(folder.join("note (2).txt").exists());
+
+        let outside = root.path().join("outside.txt");
+        fs::write(&outside, b"outside").unwrap();
+        copy_into(&[outside.clone()], &folder).unwrap();
+        copy_into(&[outside], &folder).unwrap();
+        assert!(folder.join("outside.txt").exists());
+        assert!(folder.join("outside (2).txt").exists());
+
+        assert!(move_into(&directory, &[folder.clone()], &folder).is_err());
+        assert!(copy_into(&[folder.clone()], &folder).is_err());
+    }
+
+    #[test]
+    fn dropped_cells_map_to_column_major_slots() {
+        let grid = DesktopGrid::new(size(px(480.), px(360.)), [0.; 4], 4);
+        let top_right = point(px(grid.width - 1.), px(0.));
+        assert_eq!(grid.drop_index(top_right, 4), 0);
+        let second_row = point(px(grid.width - 1.), px(DESKTOP_CELL_HEIGHT + 1.));
+        assert_eq!(grid.drop_index(second_row, 4), 1);
+        let left = point(px(0.), px(0.));
+        assert_eq!(grid.drop_index(left, 4), 4);
+    }
+
+    #[gpui::test]
+    fn dragging_a_selected_tile_carries_the_whole_selection(cx: &mut TestAppContext) {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("Desktop");
+        fs::create_dir(&directory).unwrap();
+        for name in ["first.txt", "second.txt", "third.txt"] {
+            fs::write(directory.join(name), name).unwrap();
+        }
+        let (view, visual, _work, _actions) = test_desktop(cx, &directory);
+        let first = directory.join("first.txt");
+        let second = directory.join("second.txt");
+        let third = directory.join("third.txt");
+        view.update(visual, |view, _| {
+            view.selected_many = [first.clone(), second.clone()].into();
+            assert_eq!(
+                view.drag_paths(&first),
+                vec![first.clone(), second.clone()],
+                "a selected tile drags the group in display order"
+            );
+            assert_eq!(
+                view.drag_paths(&third),
+                vec![third.clone()],
+                "an unselected tile drags only itself"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn an_external_drop_copies_into_the_desktop(cx: &mut TestAppContext) {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("Desktop");
+        fs::create_dir(&directory).unwrap();
+        fs::write(directory.join("first.txt"), b"first").unwrap();
+        let dropped = root.path().join("dropped.txt");
+        fs::write(&dropped, b"outside").unwrap();
+        let (view, visual, work, _actions) = test_desktop(cx, &directory);
+        let empty = visual.update(|window, cx| {
+            let grid = view.read(cx).grid(window);
+            grid.origin + point(px(2.), px(grid.content_height() - 8.))
+        });
+        visual.simulate_event(gpui::FileDropEvent::Entered {
+            position: empty,
+            paths: gpui::ExternalPaths::new([dropped.clone()]),
+        });
+        visual.run_until_parked();
+        visual.simulate_event(gpui::FileDropEvent::Submit { position: empty });
+        visual.run_until_parked();
+        assert!(matches!(
+            work.try_recv(),
+            Ok(Work::CopyInto { paths, target })
+                if paths == vec![dropped] && target == directory
+        ));
+    }
+
+    #[gpui::test]
+    fn an_internal_drop_on_a_folder_moves_the_file(cx: &mut TestAppContext) {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("Desktop");
+        fs::create_dir(&directory).unwrap();
+        let folder = directory.join("Folder");
+        fs::create_dir(&folder).unwrap();
+        let file = directory.join("note.txt");
+        fs::write(&file, b"note").unwrap();
+        let (view, visual, work, _actions) = test_desktop(cx, &directory);
+        let position = visual.update(|window, cx| {
+            let grid = view.read(cx).grid(window);
+            let index = view
+                .read(cx)
+                .entries
+                .iter()
+                .position(|entry| entry.path == folder)
+                .unwrap();
+            grid.origin + grid.tile(index).center()
+        });
+        visual.simulate_event(gpui::FileDropEvent::Entered {
+            position,
+            paths: gpui::ExternalPaths::new([file.clone()]),
+        });
+        visual.run_until_parked();
+        visual.simulate_event(gpui::FileDropEvent::Submit { position });
+        visual.run_until_parked();
+        assert!(matches!(
+            work.try_recv(),
+            Ok(Work::MoveInto { paths, target })
+                if paths == vec![file] && target == folder
+        ));
+    }
+
+    #[gpui::test]
+    fn an_internal_drop_reorders_the_desktop(cx: &mut TestAppContext) {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("Desktop");
+        fs::create_dir(&directory).unwrap();
+        for name in ["first.txt", "second.txt"] {
+            fs::write(directory.join(name), name).unwrap();
+        }
+        let second = directory.join("second.txt");
+        let (view, visual, work, _actions) = test_desktop(cx, &directory);
+        let first_cell = visual.update(|window, cx| {
+            let grid = view.read(cx).grid(window);
+            grid.origin + grid.tile(0).center()
+        });
+        visual.simulate_event(gpui::FileDropEvent::Entered {
+            position: first_cell,
+            paths: gpui::ExternalPaths::new([second]),
+        });
+        visual.run_until_parked();
+        visual.simulate_event(gpui::FileDropEvent::Submit {
+            position: first_cell,
+        });
+        visual.run_until_parked();
+        assert!(matches!(
+            work.try_recv(),
+            Ok(Work::SetOrder(order))
+                if order == vec!["second.txt".to_string(), "first.txt".to_string()]
+        ));
+        view.read_with(visual, |view, _| {
+            assert_eq!(view.entries[0].name, "second.txt");
+        });
     }
 
     #[test]
@@ -2287,6 +3093,8 @@ mod tests {
                 scroll: ScrollHandle::new(),
                 reserved_edges: [0.; 4],
                 appearance: Default::default(),
+                drop_target: None,
+                drop_slot: None,
             }
         });
         (view, visual, received_actions, received_work)
@@ -2565,6 +3373,8 @@ mod tests {
                 scroll: ScrollHandle::new(),
                 reserved_edges: [0.; 4],
                 appearance: Default::default(),
+                drop_target: None,
+                drop_slot: None,
             }
         });
         let (first_bounds, second_bounds) = visual.update(|window, cx| {

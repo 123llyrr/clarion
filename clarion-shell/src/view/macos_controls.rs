@@ -404,7 +404,7 @@ impl ShellView {
             .flex()
             .items_center()
             .justify_center()
-            .gap(px(scaled(8.)))
+            .gap(px(scaled(4.)))
             .rounded_full()
             .hover(move |style| style.bg(p.line.opacity(0.35)))
             .cursor_pointer()
@@ -434,10 +434,10 @@ impl ShellView {
             })
             .child(self.glyph(
                 &self.themed_glyph_path("settings-symbolic", "settings.svg"),
-                scaled(18.),
+                scaled(14.),
                 p,
             ))
-            .child(text("设置", 13., gpui::FontWeight::SEMIBOLD, p.fg))
+            .child(text("设置", 11., gpui::FontWeight::SEMIBOLD, p.fg))
             .into_any_element()
     }
 
@@ -526,7 +526,7 @@ impl ShellView {
                 } else {
                     "network-wired-symbolic"
                 },
-                false,
+                network.network.is_some(),
             ),
             PillKind::Bluetooth => (
                 "controls-bluetooth",
@@ -540,7 +540,7 @@ impl ShellView {
                 } else {
                     "bluetooth-disabled-symbolic"
                 },
-                false,
+                network.bluetooth.is_some(),
             ),
             PillKind::Dnd => (
                 "controls-dnd",
@@ -550,11 +550,13 @@ impl ShellView {
                 host.dnd,
             ),
         };
+        // The badge background carries the on/off state; the glyph itself
+        // stays neutral so an off tile never looks highlighted.
         let glyph_palette = Palette {
             fg: if selected {
                 rgb(0xffffff).into()
             } else {
-                p.accent
+                p.fg
             },
             ..p
         };
@@ -1602,6 +1604,22 @@ mod tests {
     }
 
     #[gpui::test]
+    fn the_control_center_uses_the_compositor_stage_manager_state(cx: &mut TestAppContext) {
+        let (_root, host) = private_host(cx);
+        let mut snapshot = host.read_with(cx, |host, _| host.desktop.clone());
+        snapshot.stage_manager = true;
+        host.update(cx, |host, cx| {
+            host.backend_event(crate::backend::Event::Desktop(snapshot), cx)
+        });
+        host.read_with(cx, |host, _| {
+            assert!(
+                host.snapshot().stage_manager,
+                "the compositor's toggle owns the button state"
+            );
+        });
+    }
+
+    #[gpui::test]
     fn controls_enter_toggles_stage_manager(cx: &mut TestAppContext) {
         let (_root, host) = private_host(cx);
         let window = cx.update(|cx| testing::open_panel(&host, Panel::Controls, cx));
@@ -1614,7 +1632,6 @@ mod tests {
         host.read_with(cx, |host, _| assert_eq!(host.panel, Some(Panel::Controls)));
         visual.simulate_keystrokes("enter");
         cx.run_until_parked();
-        host.read_with(cx, |host, _| assert!(host.stage_manager));
         assert!(matches!(
             commands.try_recv(),
             Ok(backend::Command::Action(

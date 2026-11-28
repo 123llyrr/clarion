@@ -907,6 +907,7 @@ impl State {
         self.ipc_refresh_workspaces();
         self.ipc_refresh_windows();
         self.ipc_refresh_overview();
+        self.ipc_refresh_stage_manager();
     }
 
     fn ipc_refresh_workspaces(&mut self) {
@@ -1125,6 +1126,24 @@ impl State {
         }
 
         let event = Event::OverviewOpenedOrClosed { is_open };
+        state.apply(event.clone());
+        server.send_event(event);
+    }
+
+    pub fn ipc_refresh_stage_manager(&mut self) {
+        let Some(server) = &self.clarion.ipc_server else {
+            return;
+        };
+
+        let mut state = server.event_stream_state.borrow_mut();
+        let state = &mut state.stage_manager;
+        let on = self.clarion.layout.stage_manager_is_on();
+
+        if state.on == on {
+            return;
+        }
+
+        let event = Event::StageManagerChanged { on };
         state.apply(event.clone());
         server.send_event(event);
     }

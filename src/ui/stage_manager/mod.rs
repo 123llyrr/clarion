@@ -16,8 +16,10 @@
 //! - `tests`: geometry checks that need no GPU or compositor state.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::time::Duration;
 
+use smithay::backend::renderer::element::memory::MemoryRenderBuffer;
 use smithay::output::Output;
 use smithay::utils::{Logical, Point, Rectangle, Size};
 
@@ -40,6 +42,30 @@ pub(crate) use render::StageRailRenderElement;
 /// Edge-on pose used when a card folds in or out.
 const EDGE_ANGLE: f64 = std::f64::consts::FRAC_PI_2;
 
+fn lerp_rect(
+    from: Rectangle<f64, Logical>,
+    to: Rectangle<f64, Logical>,
+    t: f64,
+) -> Rectangle<f64, Logical> {
+    Rectangle::new(
+        from.loc + (to.loc - from.loc).upscale(t),
+        Size::from((
+            from.size.w + (to.size.w - from.size.w) * t,
+            from.size.h + (to.size.h - from.size.h) * t,
+        )),
+    )
+}
+
+/// The hovered card's close button. It is drawn upright on top of the affine
+/// card mesh, so its rect is screen-space rather than card-local.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct StageRailClose {
+    /// Square that bounds the circular button.
+    pub(crate) rect: Rectangle<f64, Logical>,
+    /// 0..1 fade tied to the card's hover lift.
+    pub(crate) alpha: f32,
+}
+
 /// One clickable thumbnail, already positioned for the current reveal.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct StageRailCard {
@@ -50,6 +76,12 @@ pub(crate) struct StageRailCard {
     pub(crate) angle: f64,
     /// Fade applied when the card crosses the scrolling viewport edge.
     pub(crate) alpha: f32,
+    /// Close button, present while the card is hovered (and while its hover
+    /// lift fades out).
+    pub(crate) close: Option<StageRailClose>,
+    /// Whether the card accepts hover and clicks. Cards in flight and windows
+    /// still shrinking into the rail are presentation only.
+    pub(crate) interactive: bool,
 }
 
 /// Owned, per-frame description of the rail for one output.
@@ -72,6 +104,29 @@ struct ClosingCard {
     anim: Animation,
 }
 
+/// A window that just left the stage and is shrinking into its rail slot.
+#[derive(Debug)]
+struct CollectingCard {
+    core_id: u64,
+    from: Rectangle<f64, Logical>,
+}
+
+/// A running tween of the remaining thumbnails after a card joined or left
+/// the strip.
+#[derive(Debug)]
+struct Reflow {
+    from: HashMap<u64, Rectangle<f64, Logical>>,
+    anim: Animation,
+}
+
+/// A window that Stage Manager released and is growing back out of the rail.
+#[derive(Debug)]
+struct RestoringCard {
+    core_id: u64,
+    from: Rectangle<f64, Logical>,
+    to: Rectangle<f64, Logical>,
+}
+
 /// One side of a stage swap, animated between the stage and the rail.
 #[derive(Debug)]
 struct FlyingCard {
@@ -87,9 +142,25 @@ struct OutputState {
     reveal: f64,
     target: f64,
     reveal_anim: Option<Animation>,
+    /// Wall-clock deadline after which an open strip retracts. The target
+    /// stays open until this fires, so crossing an output boundary while the
+    /// strip is out does not make it disappear immediately.
+    hide_at: Option<Duration>,
     flips: HashMap<u64, Animation>,
     closing: Vec<ClosingCard>,
     flying: Vec<FlyingCard>,
+    /// Windows shrinking into the rail after they left the stage.
+    collecting: Vec<(CollectingCard, Animation)>,
+    /// Windows growing back out of the rail when Stage Manager is switched off.
+    restoring: Vec<(RestoringCard, Animation)>,
+    /// Last fully open rail slot of every collected window. Kept while the
+    /// rail is retracted so release animations know where to start.
+    slots: HashMap<u64, Rectangle<f64, Logical>>,
+    /// Target slot of every normal card from the previous plan, so a list
+    /// change can tween the survivors instead of jumping.
+    stage_slots: HashMap<u64, Rectangle<f64, Logical>>,
+    /// Survivors moving to their new slots after a card joined or left.
+    reflow: Option<Reflow>,
     /// Shared clock for both sides of a stage swap.
     swap: Option<Animation>,
     /// Per-card hover flip (0 = turned into the screen, 1 = facing you).
@@ -118,9 +189,15 @@ impl OutputState {
             reveal: 0.,
             target: 0.,
             reveal_anim: None,
+            hide_at: None,
             flips: HashMap::new(),
             closing: Vec::new(),
             flying: Vec::new(),
+            collecting: Vec::new(),
+            restoring: Vec::new(),
+            slots: HashMap::new(),
+            stage_slots: HashMap::new(),
+            reflow: None,
             swap: None,
             hover_flips: HashMap::new(),
             hover_lifts: HashMap::new(),
@@ -148,6 +225,8 @@ pub struct StageManagerUi {
     instant: bool,
     outputs: RefCell<HashMap<Output, OutputState>>,
     textures: RefCell<Vec<CardTexture>>,
+    /// Pre-rendered close-button glyphs, keyed by physical edge length.
+    close_buttons: RefCell<HashMap<i32, MemoryRenderBuffer>>,
 }
 
 impl StageManagerUi {
@@ -164,6 +243,7 @@ impl StageManagerUi {
             instant: false,
             outputs: RefCell::new(HashMap::new()),
             textures: RefCell::new(Vec::new()),
+            close_buttons: RefCell::new(HashMap::new()),
         }
     }
 
@@ -185,6 +265,9 @@ impl StageManagerUi {
                 state.flips.clear();
                 state.closing.clear();
                 state.flying.clear();
+                state.collecting.clear();
+                state.restoring.clear();
+                state.reflow = None;
                 state.swap = None;
                 state.hover_flips.clear();
                 state.hover_lifts.clear();
@@ -214,6 +297,22 @@ impl StageManagerUi {
     /// The pointer moved inside `output`. Returns whether a redraw is needed.
     pub fn pointer_moved(&mut self, output: &Output, pos: Point<f64, Logical>) -> bool {
         let mut outputs = self.outputs.borrow_mut();
+        let mut changed = false;
+        let now = self.clock.now_unadjusted();
+        let delay = Duration::from_millis(self.tuning.hide_delay_ms);
+        // Moving the pointer onto another output starts the same hide delay
+        // as leaving the strip on this one; the strip stays usable for a
+        // moment instead of vanishing as soon as the pointer crosses over.
+        for (other, state) in outputs.iter_mut() {
+            if other == output {
+                continue;
+            }
+            if state.target != 0. && state.hide_at.is_none() {
+                state.hide_at = Some(now + delay);
+                changed = true;
+            }
+            changed |= self.release_hover(state);
+        }
         let state = outputs
             .entry(output.clone())
             .or_insert_with(OutputState::new);
@@ -225,8 +324,17 @@ impl StageManagerUi {
         } else {
             false
         };
-        let target = if should_open { 1. } else { 0. };
-        let mut changed = false;
+        if should_open {
+            state.hide_at = None;
+        } else if state.hide_at.is_none() && was_open {
+            state.hide_at = Some(now + delay);
+            changed = true;
+        }
+        let target = if should_open || state.hide_at.is_some() {
+            1.
+        } else {
+            0.
+        };
         if state.target != target {
             state.target = target;
             state.reveal_anim = self
@@ -239,11 +347,40 @@ impl StageManagerUi {
             changed = true;
         }
         // Remember the pointer for hover highlighting in `plan`.
-        let hover = state
-            .cards
-            .iter()
-            .find(|card| card.geometry.contains(pos))
-            .map(|card| card.core_id);
+        // The close badge deliberately overhangs the slot above it. If the
+        // pointer is on the hovered card's badge, that card keeps the hover
+        // even though an earlier card's slot sits under the badge.
+        let keep_hovered = state.hover.and_then(|hovered| {
+            state
+                .cards
+                .iter()
+                .find(|card| card.core_id == hovered && card.interactive)
+                .filter(|card| {
+                    card.close
+                        .is_some_and(|close| close.rect.contains(pos))
+                })
+                .map(|card| card.core_id)
+        });
+        let hover = keep_hovered.or_else(|| {
+            state.cards.iter().find_map(|card| {
+                // While a card is hovered its badge may stick out of the
+                // slot, so the whole slot-plus-badge bounding box keeps it
+                // hovered. Other cards still use their plain slot.
+                if !card.interactive {
+                    return None;
+                }
+                let hit = if state.hover == Some(card.core_id) {
+                    let area = match card.close {
+                        Some(close) => card.geometry.merge(close.rect),
+                        None => card.geometry,
+                    };
+                    area.contains(pos)
+                } else {
+                    card.geometry.contains(pos)
+                };
+                hit.then_some(card.core_id)
+            })
+        });
         if state.hover != hover {
             let previous = state.hover;
             state.hover = hover;
@@ -325,19 +462,53 @@ impl StageManagerUi {
     /// The pointer left every output: close the rails.
     pub fn pointer_left(&mut self) -> bool {
         let mut outputs = self.outputs.borrow_mut();
+        let now = self.clock.now_unadjusted();
+        let delay = Duration::from_millis(self.tuning.hide_delay_ms);
         let mut changed = false;
         for state in outputs.values_mut() {
-            if state.target != 0. {
-                state.target = 0.;
-                state.reveal_anim = self.ease(state.reveal, 0., self.tuning.reveal_ms);
-                if self.instant {
-                    state.reveal = 0.;
-                }
+            if state.target != 0. && state.hide_at.is_none() {
+                state.hide_at = Some(now + delay);
                 changed = true;
             }
             changed |= self.release_hover(state);
         }
         changed
+    }
+
+    /// Start a retraction whose hide delay has expired. Returns whether a
+    /// redraw is needed.
+    pub fn tick(&mut self) -> bool {
+        let now = self.clock.now_unadjusted();
+        let mut outputs = self.outputs.borrow_mut();
+        let mut changed = false;
+        for state in outputs.values_mut() {
+            if state.hide_at.is_some_and(|deadline| now >= deadline) {
+                state.hide_at = None;
+                if state.target != 0. {
+                    state.target = 0.;
+                    state.reveal_anim = self.ease(state.reveal, 0., self.tuning.reveal_ms);
+                    if self.instant {
+                        state.reveal = 0.;
+                    }
+                }
+                self.release_hover(state);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Earliest pending hide deadline in the shared (unadjusted) clock domain.
+    pub fn next_hide_deadline(&self) -> Option<Duration> {
+        self.outputs
+            .borrow()
+            .values()
+            .filter_map(|state| state.hide_at)
+            .min()
+    }
+
+    pub fn now_unadjusted(&self) -> Duration {
+        self.clock.now_unadjusted()
     }
 
     pub fn clear_hover(&mut self, output: &Output) -> bool {
@@ -458,6 +629,118 @@ impl StageManagerUi {
             .map(|card| card.geometry)
     }
 
+    /// Shrink windows that just left the stage into their rail slots.
+    ///
+    /// The caller passes them in rail order, most recent first. They keep
+    /// their on-screen size at the start, so the first frame matches exactly
+    /// what the workspace was showing.
+    pub fn begin_collect(
+        &mut self,
+        output: &Output,
+        windows: &[(u64, Rectangle<f64, Logical>)],
+    ) {
+        if windows.is_empty() {
+            return;
+        }
+        let mut outputs = self.outputs.borrow_mut();
+        let state = outputs.entry(output.clone()).or_insert_with(OutputState::new);
+        // Update the rail order first: the most recent window goes on top.
+        for (core_id, _) in windows.iter().rev() {
+            state.mru.retain(|id| id != core_id);
+            state.mru.insert(0, *core_id);
+        }
+        if self.instant {
+            return;
+        }
+        for (core_id, from) in windows {
+            state.collecting.retain(|(card, _)| card.core_id != *core_id);
+            state.restoring.retain(|(card, _)| card.core_id != *core_id);
+            state.collecting.push((
+                CollectingCard {
+                    core_id: *core_id,
+                    from: *from,
+                },
+                Animation::ease(
+                    self.clock.clone(),
+                    0.,
+                    1.,
+                    0.,
+                    self.tuning.collect_ms,
+                    Curve::MACOS_SETTLE,
+                ),
+            ));
+        }
+        state.hover = None;
+    }
+
+    /// Grow windows back out of the rail when Stage Manager is switched off.
+    ///
+    /// The targets are the windows' ordinary layout rects. The callers keep
+    /// those windows hidden until the flights land.
+    pub fn begin_restore(
+        &mut self,
+        output: &Output,
+        windows: &[(u64, Rectangle<f64, Logical>)],
+    ) {
+        if windows.is_empty() {
+            return;
+        }
+        let mut outputs = self.outputs.borrow_mut();
+        let state = outputs.entry(output.clone()).or_insert_with(OutputState::new);
+        for (core_id, to) in windows {
+            // Prefer the card as it was last drawn, then the fully open slot,
+            // then the target when the rail never laid the window out.
+            let from = state
+                .cards
+                .iter()
+                .find(|card| card.core_id == *core_id && card.interactive)
+                .map(|card| card.geometry)
+                .or_else(|| state.slots.get(core_id).copied())
+                .unwrap_or(*to);
+            state.restoring.retain(|(card, _)| card.core_id != *core_id);
+            state.collecting.retain(|(card, _)| card.core_id != *core_id);
+            if self.instant {
+                continue;
+            }
+            state.restoring.push((
+                RestoringCard {
+                    core_id: *core_id,
+                    from,
+                    to: *to,
+                },
+                Animation::ease(
+                    self.clock.clone(),
+                    0.,
+                    1.,
+                    0.,
+                    self.tuning.restore_ms,
+                    Curve::MACOS_SETTLE,
+                ),
+            ));
+        }
+        state.hover = None;
+    }
+
+    /// Drop any release flights, e.g. when Stage Manager is switched back on.
+    pub fn cancel_restores(&mut self) {
+        for state in self.outputs.borrow_mut().values_mut() {
+            state.restoring.clear();
+        }
+    }
+
+    /// Whether every release animation on `output` has landed.
+    pub fn restore_finished(&self, output: &Output) -> bool {
+        self.outputs
+            .borrow()
+            .get(output)
+            .is_none_or(|state| {
+                state
+                    .restoring
+                    .iter()
+                    .all(|(_, anim)| anim.clamped_value() >= 0.999 || anim.is_done())
+            })
+    }
+
     /// Animate a two-sided exchange: the outgoing window folds into the rail
     /// while the clicked window grows from its card onto the stage.
     #[allow(clippy::too_many_arguments)]
@@ -563,8 +846,22 @@ impl StageManagerUi {
         state
             .cards
             .iter()
-            .find(|card| card.geometry.contains(pos))
+            .find(|card| card.interactive && card.geometry.contains(pos))
             .map(|card| card.core_id)
+    }
+
+    /// Window whose close button contains `pos`, when the rail is open.
+    pub(crate) fn close_at(&self, output: &Output, pos: Point<f64, Logical>) -> Option<u64> {
+        let outputs = self.outputs.borrow();
+        let state = outputs.get(output)?;
+        if state.reveal < 0.05 {
+            return None;
+        }
+        state.cards.iter().find_map(|card| {
+            card.close
+                .filter(|close| close.alpha > 0.5 && close.rect.contains(pos))
+                .map(|_| card.core_id)
+        })
     }
 
     /// True when a position belongs to the rail surface, so window hit testing
@@ -661,11 +958,15 @@ impl StageManagerUi {
 
         // Newly collected windows flip open from the edge.
         let current: HashSet<u64> = windows.iter().map(|(id, _)| *id).collect();
+        let collecting_now: HashSet<u64> =
+            state.collecting.iter().map(|(card, _)| card.core_id).collect();
         if instant {
             state.flips.clear();
         } else {
             for id in &current {
-                if !state.known.contains(id) {
+                // A window animating out of the stage already starts upright;
+                // an edge-on flip would jump when the flight hands it over.
+                if !state.known.contains(id) && !collecting_now.contains(id) {
                     state.flips.entry(*id).or_insert_with(|| {
                         Animation::ease(
                             self.clock.clone(),
@@ -680,7 +981,7 @@ impl StageManagerUi {
             }
             state.flips.retain(|id, anim| !anim.is_done() && current.contains(id));
         }
-        state.known = current;
+        state.known = current.clone();
 
         // Retire finished flip-out and flight cards.
         if instant {
@@ -717,13 +1018,168 @@ impl StageManagerUi {
         state.scrollable = geometry.scrolling;
         state.scroll_step = geometry.step;
 
+        // Tween the survivors when a card joins or leaves the strip. Pure
+        // scrolling keeps its own animation and does not change the list.
+        let mut new_slots: HashMap<u64, Rectangle<f64, Logical>> = HashMap::new();
+        for (id, rect, _) in &geometry.cards {
+            new_slots.entry(*id).or_insert(*rect);
+        }
+        let unique_slots = new_slots.len() == geometry.cards.len();
+        let old_slots = std::mem::take(&mut state.stage_slots);
+        let list_changed = new_slots.keys().collect::<BTreeSet<_>>()
+            != old_slots.keys().collect::<BTreeSet<_>>();
+        if unique_slots && reveal > 0.01 && !old_slots.is_empty() && list_changed {
+            if self.instant {
+                state.reflow = None;
+            } else {
+                let mut from = HashMap::new();
+                for id in new_slots.keys() {
+                    let Some(old) = old_slots.get(id).copied() else {
+                        continue;
+                    };
+                    // A new change during a flight continues from where the
+                    // card is drawn, not from its stale target.
+                    let current = if let Some(reflow) = &state.reflow {
+                        let t = reflow.anim.clamped_value().clamp(0., 1.);
+                        lerp_rect(reflow.from.get(id).copied().unwrap_or(old), old, t)
+                    } else {
+                        old
+                    };
+                    from.insert(*id, current);
+                }
+                state.reflow = (!from.is_empty()).then(|| Reflow {
+                    from,
+                    anim: Animation::ease(
+                        self.clock.clone(),
+                        0.,
+                        1.,
+                        0.,
+                        self.tuning.reflow_ms,
+                        Curve::MACOS_EASE_OUT,
+                    ),
+                });
+            }
+        } else if !unique_slots {
+            // Ring copies have no single slot per id; leave them in place.
+            state.reflow = None;
+        }
+        state.stage_slots = new_slots;
+
+        // Remember where every thumbnail rests when fully out. The rail is
+        // usually retracted, but a release animation still has to start from
+        // the thumbnail's home.
+        let full = rail_geometry(area, 1., &windows, state.scroll, &self.tuning);
+        state.slots.clear();
+        state
+            .slots
+            .extend(full.cards.iter().map(|(id, rect, _)| (*id, *rect)));
+
+        // Windows that just left the stage shrink from their on-screen rect
+        // into their rail slot. Their destination is the fully open slot so
+        // the motion still reads when the rail itself is retracted; when the
+        // rail is closed they fade out over the last quarter.
+        let mut collecting_cards = Vec::new();
+        if !state.collecting.is_empty() {
+            let mut slots = state.slots.clone();
+            // Prefer the slot the open rail is actually using right now.
+            for (id, rect, _) in &geometry.cards {
+                slots.insert(*id, *rect);
+            }
+            let revealed = state.target >= 0.5;
+            let resting_angle = self.tuning.resting_angle;
+            state.collecting.retain(|(card, anim)| {
+                let t = anim.clamped_value().clamp(0., 1.);
+                if t >= 0.999 || !current.contains(&card.core_id) {
+                    return false;
+                }
+                let Some(slot) = slots.get(&card.core_id).copied() else {
+                    return false;
+                };
+                let from = card.from;
+                let geometry = Rectangle::new(
+                    from.loc + (slot.loc - from.loc).upscale(t),
+                    Size::from((
+                        from.size.w + (slot.size.w - from.size.w) * t,
+                        from.size.h + (slot.size.h - from.size.h) * t,
+                    )),
+                );
+                let alpha = if revealed {
+                    1.
+                } else {
+                    ((1. - t) / 0.25).clamp(0., 1.)
+                } as f32;
+                if alpha > 0.01 {
+                    collecting_cards.push(StageRailCard {
+                        core_id: card.core_id,
+                        geometry,
+                        angle: resting_angle * t,
+                        alpha,
+                        close: None,
+                        interactive: false,
+                    });
+                }
+                true
+            });
+        }
+
+        // Windows Stage Manager released grow from their thumbnail back to
+        // their ordinary layout rect. The caller keeps them hidden until the
+        // flights land, so the card is the only copy on screen.
+        let mut restoring_cards = Vec::new();
+        if !state.restoring.is_empty() {
+            let resting_angle = self.tuning.resting_angle;
+            state.restoring.retain(|(card, anim)| {
+                let t = anim.clamped_value().clamp(0., 1.);
+                if t >= 0.999 {
+                    return false;
+                }
+                let from = card.from;
+                let to = card.to;
+                let geometry = Rectangle::new(
+                    from.loc + (to.loc - from.loc).upscale(t),
+                    Size::from((
+                        from.size.w + (to.size.w - from.size.w) * t,
+                        from.size.h + (to.size.h - from.size.h) * t,
+                    )),
+                );
+                restoring_cards.push(StageRailCard {
+                    core_id: card.core_id,
+                    geometry,
+                    angle: resting_angle * (1. - t),
+                    alpha: 1.,
+                    close: None,
+                    interactive: false,
+                });
+                true
+            });
+        }
+        let collecting_ids: HashSet<u64> =
+            collecting_cards.iter().map(|card| card.core_id).collect();
+        let restoring_ids: HashSet<u64> =
+            restoring_cards.iter().map(|card| card.core_id).collect();
+
         let mut cards = Vec::with_capacity(
-            geometry.cards.len() + state.closing.len() + state.flying.len(),
+            collecting_cards.len()
+                + restoring_cards.len()
+                + geometry.cards.len()
+                + state.closing.len()
+                + state.flying.len(),
         );
+        cards.extend(collecting_cards);
+        cards.extend(restoring_cards);
         for (core_id, rect, alpha) in geometry.cards {
             // A window in flight is drawn by its own animated rect.
-            if flying_ids.contains(&core_id) {
+            if flying_ids.contains(&core_id)
+                || collecting_ids.contains(&core_id)
+                || restoring_ids.contains(&core_id)
+            {
                 continue;
+            }
+            let mut rect = rect;
+            if let Some(reflow) = &state.reflow {
+                let t = reflow.anim.clamped_value().clamp(0., 1.);
+                let start = reflow.from.get(&core_id).copied().unwrap_or(rect);
+                rect = lerp_rect(start, rect, t);
             }
             let open = state
                 .flips
@@ -754,16 +1210,64 @@ impl StageManagerUi {
                     }
                 }
             };
+            let geometry = if lift > 0.01 {
+                grow(rect, self.tuning.hover_lift * lift)
+            } else {
+                rect
+            };
+            // Fade the badge with the same curve as the lift, so leaving a
+            // card does not make the button pop out of existence.
+            let close = (lift > 0.01)
+                .then(|| {
+                    let size = self.tuning.close_button_size;
+                    (geometry.size.w >= size && geometry.size.h >= size).then_some(size)
+                })
+                .flatten()
+                .map(|size| {
+                    let cos = angle.cos();
+                    let shear = angle.sin() * self.tuning.shear;
+                    // Centre the badge on the card's projected top-right
+                    // corner, so it sits half inside the thumbnail and half
+                    // outside. Projecting the card-local corner through the
+                    // exact affine transform used by the mesh keeps it on the
+                    // edge while the card turns.
+                    let local_x = geometry.size.w;
+                    let centre = Point::from((
+                        geometry.loc.x + local_x * cos,
+                        geometry.loc.y + local_x * shear,
+                    ));
+                    let mut rect = Rectangle::new(
+                        centre - Point::from((size / 2., size / 2.)),
+                        Size::from((size, size)),
+                    );
+                    // A large sheared card near the top of the area can
+                    // project its corner past the edge; keep the badge
+                    // reachable.
+                    let margin = 2.;
+                    let max_x = (area.loc.x + area.size.w - size - margin).max(area.loc.x + margin);
+                    let max_y = (area.loc.y + area.size.h - size - margin).max(area.loc.y + margin);
+                    rect.loc.x = rect.loc.x.clamp(area.loc.x + margin, max_x);
+                    rect.loc.y = rect.loc.y.clamp(area.loc.y + margin, max_y);
+                    StageRailClose {
+                        rect,
+                        alpha: lift as f32,
+                    }
+                });
             cards.push(StageRailCard {
                 core_id,
-                geometry: if lift > 0.01 {
-                    grow(rect, self.tuning.hover_lift * lift)
-                } else {
-                    rect
-                },
+                geometry,
                 angle,
                 alpha,
+                close,
+                interactive: true,
             });
+        }
+        if state
+            .reflow
+            .as_ref()
+            .is_some_and(|reflow| reflow.anim.clamped_value() >= 0.999)
+        {
+            state.reflow = None;
         }
         for closing in &state.closing {
             // The clicked card folds away edge-on.
@@ -771,8 +1275,11 @@ impl StageManagerUi {
             cards.push(StageRailCard {
                 core_id: closing.core_id,
                 geometry: closing.geometry,
-                angle: self.tuning.resting_angle + (EDGE_ANGLE - self.tuning.resting_angle) * (1. - progress),
+                angle: self.tuning.resting_angle
+                    + (EDGE_ANGLE - self.tuning.resting_angle) * (1. - progress),
                 alpha: 1.,
+                close: None,
+                interactive: false,
             });
         }
         let swap_t = state
@@ -795,6 +1302,8 @@ impl StageManagerUi {
                 geometry,
                 angle,
                 alpha: 1.,
+                close: None,
+                interactive: false,
             });
         }
         // Keep the offscreen textures only for cards that are still shown;
@@ -807,8 +1316,13 @@ impl StageManagerUi {
 
         StageRailPlan {
             // The per-card progress already fades each thumbnail in, so the
-            // whole-rail fade only needs to cover the very start.
-            alpha: (reveal * 2.2).clamp(0., 1.) as f32,
+            // whole-rail fade only needs to cover the very start. A collect
+            // flight is visible even when the rail itself is retracted.
+            alpha: if state.collecting.is_empty() && state.restoring.is_empty() {
+                (reveal * 2.2).clamp(0., 1.) as f32
+            } else {
+                1.
+            },
             cards,
         }
     }
@@ -827,6 +1341,18 @@ impl StageManagerUi {
                 .closing
                 .iter()
                 .any(|closing| !closing.anim.is_done())
+            || state
+                .collecting
+                .iter()
+                .any(|(_, anim)| !anim.is_done())
+            || state
+                .restoring
+                .iter()
+                .any(|(_, anim)| !anim.is_done())
+            || state
+                .reflow
+                .as_ref()
+                .is_some_and(|reflow| !reflow.anim.is_done())
             || state.swap.as_ref().is_some_and(|anim| !anim.is_done())
             || state.hover_flips.values().any(|anim| !anim.is_done())
             || state.hover_lifts.values().any(|anim| !anim.is_done())
@@ -839,6 +1365,8 @@ impl StageManagerUi {
             state.reveal_anim.take_if(|anim| anim.is_done());
             state.flips.retain(|_, anim| !anim.is_done());
             state.closing.retain(|closing| !closing.anim.is_done());
+            state.collecting.retain(|(_, anim)| !anim.is_done());
+            state.restoring.retain(|(_, anim)| !anim.is_done());
             if state.swap.as_ref().is_some_and(|anim| anim.is_done()) {
                 state.swap = None;
                 // The landed card starts flat and tilts into the rail: no

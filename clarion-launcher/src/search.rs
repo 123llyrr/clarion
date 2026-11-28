@@ -220,6 +220,7 @@ mod tests {
             icon_name: None,
             startup_wm_class: None,
             mime_types: Vec::new(),
+            actions: Vec::new(),
         }
     }
 

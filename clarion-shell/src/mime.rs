@@ -70,6 +70,7 @@ mod tests {
             icon_name: None,
             startup_wm_class: None,
             mime_types: mime_types.iter().map(|mime| (*mime).into()).collect(),
+            actions: Vec::new(),
         }
     }
 

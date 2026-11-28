@@ -1,5 +1,5 @@
 use clarion_config::{Config, Workspace, WorkspaceName};
-use smithay::utils::{Logical, Physical, Point};
+use smithay::utils::{Logical, Physical, Point, Size};
 
 use super::client::ClientId;
 use super::stage_render::pixels;
@@ -23,6 +23,10 @@ fn add_window(f: &mut Fixture, client: ClientId, color: [u32; 4]) {
 }
 
 fn setup_many(scale: f64, windows: usize) -> Fixture {
+    setup_many_with_stage(scale, windows, true)
+}
+
+fn setup_many_with_stage(scale: f64, windows: usize, stage_on: bool) -> Fixture {
     let mut config = Config {
         workspaces: ["first"]
             .into_iter()
@@ -35,7 +39,7 @@ fn setup_many(scale: f64, windows: usize) -> Fixture {
         ..Default::default()
     };
     config.hotkey_overlay.skip_at_startup = true;
-    config.overview.stage_manager.on = true;
+    config.overview.stage_manager.on = stage_on;
     config.layout.auto_stack_new_windows = false;
 
     let mut f = Fixture::with_config(config);
@@ -259,6 +263,416 @@ fn stage_manager_click_puts_the_selected_window_on_stage() {
         .find_map(|(_, window)| (window.core_id() == before).then(|| window.window.clone()))
         .unwrap();
     assert!(!f.clarion().layout.is_minimized(&before_window));
+}
+
+#[test]
+fn stage_manager_close_button_closes_the_hovered_card_without_a_swap() {
+    let scale = 1.;
+    let mut f = setup(scale);
+    let output = f.clarion_output(1);
+    let view = f
+        .clarion()
+        .layout
+        .monitor_for_output(&output)
+        .unwrap()
+        .view_size();
+    let client = f.state.clients[0].id;
+    let before = f
+        .clarion()
+        .layout
+        .monitor_for_output(&output)
+        .unwrap()
+        .active_workspace_ref()
+        .active_window()
+        .unwrap()
+        .core_id();
+
+    // Reveal the rail: a resting pointer only shows cards, no badges.
+    f.clarion().clock.set_complete_instantly(true);
+    f.clarion()
+        .stage_manager_ui
+        .pointer_moved(&output, Point::from((2., view.h / 2.)));
+    let plan = f.clarion().scene_for_output(&output).ui.stage_rail;
+    assert_eq!(plan.cards.len(), 1);
+    let card = plan.cards[0];
+    assert!(
+        card.close.is_none(),
+        "the close badge only appears while a card is hovered"
+    );
+
+    // Hover the card: the badge sits in its top-right quadrant.
+    let card_centre = card.geometry.loc + card.geometry.size.to_point().downscale(2.);
+    f.clarion()
+        .stage_manager_ui
+        .pointer_moved(&output, card_centre);
+    let plan = f.clarion().scene_for_output(&output).ui.stage_rail;
+    let hovered = plan.cards[0];
+    let close = hovered.close.expect("hover shows the close badge");
+    let badge = close.rect.loc + close.rect.size.to_point().downscale(2.);
+    assert!(
+        badge.x > card_centre.x && badge.y < card_centre.y,
+        "the badge sits at the card's top-right: {badge:?} vs {card_centre:?}"
+    );
+    // The badge is centred on the card's projected top-right corner, so it
+    // hangs over the edge instead of floating inside the thumbnail.
+    let tuning = f.clarion().stage_manager_ui.tuning();
+    let corner: Point<f64, Logical> = Point::from((
+        hovered.geometry.loc.x + hovered.geometry.size.w * hovered.angle.cos(),
+        hovered.geometry.loc.y
+            + hovered.geometry.size.w * hovered.angle.sin() * tuning.shear,
+    ));
+    assert!(
+        (badge.x - corner.x).abs() < 0.01 && (badge.y - corner.y).abs() < 0.01,
+        "the badge centre sits on the projected corner: {badge:?} vs {corner:?}"
+    );
+    assert!(
+        close.rect.overlaps(card.geometry),
+        "the badge still overlaps the thumbnail"
+    );
+    assert!(
+        !card.geometry.contains_rect(close.rect),
+        "the badge sticks out of the thumbnail"
+    );
+    assert_eq!(
+        f.clarion().stage_manager_ui.close_at(&output, badge),
+        Some(card.core_id)
+    );
+
+    // The badge is actually composited above the sheared card mesh: its
+    // centre draws the white cross, not the card's window content.
+    let width = f.clarion_output(1).current_mode().unwrap().size.w as usize;
+    let image = pixels(&mut f, RenderTarget::Output);
+    let cross = at(&image, width, badge, scale);
+    assert!(
+        cross[..3].iter().all(|channel| *channel > 170),
+        "the close badge paints a white cross: {cross:?}"
+    );
+
+    // Clicking the badge closes the window and must not take the stage.
+    let surface = f
+        .clarion()
+        .layout
+        .windows()
+        .find_map(|(_, window)| {
+            (window.core_id() == card.core_id).then(|| window.toplevel().wl_surface().clone())
+        })
+        .unwrap();
+    assert!(f.clarion().stage_manager_click(&output, badge));
+    assert!(
+        f.clarion().stage_swap_output.is_none(),
+        "the close badge never starts a stage swap"
+    );
+    let after = f
+        .clarion()
+        .layout
+        .monitor_for_output(&output)
+        .unwrap()
+        .active_workspace_ref()
+        .active_window()
+        .unwrap()
+        .core_id();
+    assert_eq!(after, before, "the stage window stays on stage");
+
+    f.double_roundtrip(client);
+    let client_surface = f
+        .client(client)
+        .state
+        .windows
+        .iter()
+        .find(|window| {
+            wayland_client::Proxy::id(&window.surface).protocol_id()
+                == wayland_server::Resource::id(&surface).protocol_id()
+        })
+        .map(|window| window.surface.clone())
+        .expect("the parked window belongs to the test client");
+    assert!(
+        f.client(client).window(&client_surface).close_requested,
+        "the clicked card's window receives a close request"
+    );
+    f.clarion().clock.set_complete_instantly(false);
+}
+
+#[test]
+fn closing_a_parked_card_does_not_flash_a_ghost_close_animation() {
+    let scale = 1.;
+    let mut f = setup(scale);
+    let output = f.clarion_output(1);
+    let view = f
+        .clarion()
+        .layout
+        .monitor_for_output(&output)
+        .unwrap()
+        .view_size();
+    let client = f.state.clients[0].id;
+
+    // Reveal the rail, hover the parked card and close it through the badge.
+    f.clarion().clock.set_complete_instantly(true);
+    f.clarion()
+        .stage_manager_ui
+        .pointer_moved(&output, Point::from((2., view.h / 2.)));
+    let plan = f.clarion().scene_for_output(&output).ui.stage_rail;
+    let card = plan.cards[0];
+    let card_centre = card.geometry.loc + card.geometry.size.to_point().downscale(2.);
+    f.clarion()
+        .stage_manager_ui
+        .pointer_moved(&output, card_centre);
+    let plan = f.clarion().scene_for_output(&output).ui.stage_rail;
+    let close = plan.cards[0].close.expect("hover shows the close badge");
+    let badge = close.rect.loc + close.rect.size.to_point().downscale(2.);
+    assert!(f.clarion().stage_manager_click(&output, badge));
+
+    // The app actually goes away: destroying the toplevel must not leave a
+    // close animation captured from the window's parked, off-stage slot.
+    let surface = f
+        .clarion()
+        .layout
+        .windows()
+        .find_map(|(_, window)| {
+            (window.core_id() == card.core_id).then(|| window.toplevel().wl_surface().clone())
+        })
+        .unwrap();
+    let c = f.client(client);
+    let idx = c
+        .state
+        .windows
+        .iter()
+        .position(|window| {
+            wayland_client::Proxy::id(&window.surface).protocol_id()
+                == wayland_server::Resource::id(&surface).protocol_id()
+        })
+        .unwrap();
+    let window = c.state.windows.remove(idx);
+    window.xdg_toplevel.destroy();
+    window.xdg_surface.destroy();
+    window.surface.destroy();
+    let client_id = c.id;
+    f.double_roundtrip(client_id);
+
+    let monitor = f
+        .clarion()
+        .layout
+        .monitor_for_output(&output)
+        .expect("the output keeps its monitor");
+    assert_eq!(
+        monitor.closing_windows().count(),
+        0,
+        "a parked window closing must not animate at the screen edge"
+    );
+    assert!(
+        !f.clarion()
+            .layout
+            .windows()
+            .any(|(_, window)| window.core_id() == card.core_id),
+        "the window is gone from the layout"
+    );
+    f.clarion().clock.set_complete_instantly(false);
+}
+
+#[test]
+fn opening_a_window_collects_the_old_stage_into_the_rail() {
+    let scale = 1.;
+    let mut f = setup(scale);
+    let output = f.clarion_output(1);
+    let client = f.state.clients[0].id;
+    // Settle the layout first: the previous stage rect is recorded per frame.
+    f.clarion().update_render_elements(None);
+    let (old_active, old_rect) = {
+        let workspace = f
+            .clarion()
+            .layout
+            .monitor_for_output(&output)
+            .unwrap()
+            .active_workspace_ref();
+        let active = workspace.active_window().unwrap();
+        (
+            active.core_id(),
+            workspace.window_render_rect(&active.window).unwrap(),
+        )
+    };
+
+    // The new window takes the stage; the old one should not just vanish.
+    add_window(&mut f, client, [0, u32::MAX, 0, u32::MAX]);
+    f.clarion().update_render_elements(None);
+    f.double_roundtrip(client);
+    f.clarion().update_render_elements(None);
+
+    let plan = f.clarion().scene_for_output(&output).ui.stage_rail;
+    let flight = plan
+        .cards
+        .iter()
+        .find(|card| card.core_id == old_active && !card.interactive)
+        .expect("the old stage window shrinks into the rail");
+    // A little time passes between starting the flight and building the
+    // plan, so allow a few percent of the shrink.
+    assert!(
+        flight.geometry.size.w <= old_rect.size.w + 0.5
+            && flight.geometry.size.h <= old_rect.size.h + 0.5,
+        "the flight never starts larger than the window: {:?} vs {:?}",
+        flight.geometry.size,
+        old_rect.size
+    );
+    assert!(
+        flight.geometry.size.w > old_rect.size.w * 0.9,
+        "the flight starts at the window's on-screen size: {:?} vs {:?}",
+        flight.geometry.size,
+        old_rect.size
+    );
+    assert!(
+        (flight.geometry.loc.x - old_rect.loc.x).abs() < 80.
+            && (flight.geometry.loc.y - old_rect.loc.y).abs() < 80.,
+        "the flight starts near the window's position: {:?} vs {:?}",
+        flight.geometry.loc,
+        old_rect.loc
+    );
+
+    // Halfway through the shrink it is smaller than the window, but still on
+    // its way to the rail slot.
+    let now = f.clarion().clock.now_unadjusted();
+    f.clarion()
+        .clock
+        .set_unadjusted(now + std::time::Duration::from_millis(170));
+    let plan = f.clarion().scene_for_output(&output).ui.stage_rail;
+    let mid = plan
+        .cards
+        .iter()
+        .find(|card| card.core_id == old_active && !card.interactive)
+        .expect("the collect flight is still running");
+    assert!(
+        mid.geometry.size.w < old_rect.size.w * 0.95,
+        "the window shrinks towards the rail: {:?} vs {:?}",
+        mid.geometry.size,
+        old_rect.size
+    );
+    assert!(mid.geometry.size.w > 0.);
+}
+
+#[test]
+fn switching_stage_manager_on_collects_the_visible_windows() {
+    let scale = 1.;
+    let mut f = setup_many_with_stage(scale, 3, false);
+    let output = f.clarion_output(1);
+    let (active, visible) = {
+        let workspace = f
+            .clarion()
+            .layout
+            .monitor_for_output(&output)
+            .unwrap()
+            .active_workspace_ref();
+        let active = workspace.active_window().unwrap().core_id();
+        let windows: Vec<(u64, Size<f64, Logical>)> = workspace
+            .windows()
+            .filter_map(|window| {
+                workspace
+                    .window_render_rect(&window.window)
+                    .map(|rect| (window.core_id(), rect.size))
+            })
+            .collect();
+        (active, windows)
+    };
+    assert_eq!(visible.len(), 3);
+
+    assert!(
+        f.clarion().layout.toggle_stage_manager(),
+        "Stage Manager turns on"
+    );
+    f.clarion().update_render_elements(None);
+    let plan = f.clarion().scene_for_output(&output).ui.stage_rail;
+
+    for (id, size) in visible.iter().filter(|(id, _)| *id != active) {
+        let flight = plan
+            .cards
+            .iter()
+            .find(|card| card.core_id == *id && !card.interactive)
+            .unwrap_or_else(|| panic!("window {id} animates into the rail"));
+        assert!(
+            (flight.geometry.size.w - size.w).abs() < 1.5
+                && (flight.geometry.size.h - size.h).abs() < 1.5,
+            "window {id} starts at its visible size: {:?} vs {:?}",
+            flight.geometry.size,
+            size
+        );
+    }
+    assert!(
+        plan.cards
+            .iter()
+            .filter(|card| !card.interactive)
+            .all(|card| card.core_id != active),
+        "the window on stage stays on stage"
+    );
+}
+
+#[test]
+fn switching_stage_manager_off_grows_the_windows_back_out_of_the_rail() {
+    let scale = 1.;
+    let mut f = setup_many(scale, 3);
+    let output = f.clarion_output(1);
+    f.clarion().update_render_elements(None);
+    // Compute the rail plan once so the fully open slots are known.
+    f.clarion().scene_for_output(&output);
+    let hidden = f
+        .clarion()
+        .layout
+        .monitor_for_output(&output)
+        .unwrap()
+        .stage_hidden()
+        .to_vec();
+    assert_eq!(hidden.len(), 2, "two windows wait in the rail");
+
+    assert!(
+        !f.clarion().layout.toggle_stage_manager(),
+        "Stage Manager turns off"
+    );
+    f.clarion().update_render_elements(None);
+
+    // The released windows grow out of the rail instead of popping back.
+    let plan = f.clarion().scene_for_output(&output).ui.stage_rail;
+    let restore: Vec<_> = plan
+        .cards
+        .iter()
+        .filter(|card| !card.interactive && hidden.contains(&card.core_id))
+        .collect();
+    assert_eq!(restore.len(), 2, "both released windows animate back");
+    for card in &restore {
+        assert!(
+            card.geometry.loc.x < 200.,
+            "the flight starts at the left rail: {:?}",
+            card.geometry
+        );
+        assert!(card.alpha > 0.99);
+    }
+    // They stay hidden while their flight is on screen.
+    assert_eq!(
+        f.clarion()
+            .layout
+            .monitor_for_output(&output)
+            .unwrap()
+            .stage_hidden()
+            .len(),
+        2,
+        "the real windows wait for the animation"
+    );
+
+    // Once the flight lands, the ordinary windows reappear.
+    let now = f.clarion().clock.now_unadjusted();
+    let restore_ms = f.clarion().stage_manager_ui.tuning().restore_ms;
+    f.clarion()
+        .clock
+        .set_unadjusted(now + std::time::Duration::from_millis(restore_ms + 80));
+    f.clarion().update_render_elements(None);
+    assert!(
+        f.clarion()
+            .layout
+            .monitor_for_output(&output)
+            .unwrap()
+            .stage_hidden()
+            .is_empty(),
+        "the windows come back after the animation"
+    );
+    let plan = f.clarion().scene_for_output(&output).ui.stage_rail;
+    assert!(
+        plan.cards.iter().all(|card| card.interactive),
+        "no release flight is left behind"
+    );
 }
 
 #[test]
@@ -557,6 +971,81 @@ fn hovering_a_card_only_turns_it_partway() {
 }
 
 #[test]
+fn the_close_badge_keeps_its_card_hovered_over_the_slot_above() {
+    let mut f = setup_many(1., 3);
+    let output = f.clarion_output(1);
+    let view = f
+        .clarion()
+        .layout
+        .monitor_for_output(&output)
+        .unwrap()
+        .view_size();
+    f.clarion().clock.set_complete_instantly(true);
+    f.clarion().stage_manager_ui.update_config(true);
+    f.clarion()
+        .stage_manager_ui
+        .pointer_moved(&output, Point::from((2., view.h / 2.)));
+    let plan = f.clarion().scene_for_output(&output).ui.stage_rail;
+    assert_eq!(plan.cards.len(), 2);
+
+    // Hover the lower card so its badge hangs over the card above.
+    let lower = plan.cards[1];
+    let lower_center = lower.geometry.loc + lower.geometry.size.to_point().downscale(2.);
+    f.clarion()
+        .stage_manager_ui
+        .pointer_moved(&output, lower_center);
+    let plan = f.clarion().scene_for_output(&output).ui.stage_rail;
+    let lower = plan
+        .cards
+        .iter()
+        .find(|card| card.core_id == lower.core_id)
+        .copied()
+        .unwrap();
+    let close = lower.close.expect("hover shows the close badge");
+    let above = plan
+        .cards
+        .iter()
+        .find(|card| card.core_id != lower.core_id && card.interactive)
+        .expect("the upper card")
+        .geometry;
+
+    // Find the part of the badge that overlaps the upper slot.
+    let mut overlap = None;
+    for x in 0..=20 {
+        for y in 0..=20 {
+            let point = Point::from((
+                close.rect.loc.x + close.rect.size.w * (f64::from(x) / 20.),
+                close.rect.loc.y + close.rect.size.h * (f64::from(y) / 20.),
+            ));
+            if above.contains(point) {
+                overlap = Some(point);
+                break;
+            }
+        }
+        if overlap.is_some() {
+            break;
+        }
+    }
+    let point = overlap.unwrap_or_else(|| {
+        panic!(
+            "the badge overhangs the card above: lower={:?} close={:?} above={:?}",
+            lower.geometry, close.rect, above
+        )
+    });
+    assert_eq!(
+        f.clarion().stage_manager_ui.hovered(&output),
+        Some(lower.core_id)
+    );
+    f.clarion().stage_manager_ui.pointer_moved(&output, point);
+    assert_eq!(
+        f.clarion().stage_manager_ui.hovered(&output),
+        Some(lower.core_id),
+        "the close badge keeps its own card hovered over the slot above"
+    );
+    f.clarion().clock.set_complete_instantly(false);
+}
+
+#[test]
 fn leaving_a_card_animates_back_instead_of_snapping() {
     let mut f = setup(1.);
     let output = f.clarion_output(1);
@@ -630,4 +1119,217 @@ fn leaving_a_card_animates_back_instead_of_snapping() {
         leaving.angle,
         hovered.angle
     );
+}
+
+#[test]
+fn the_previous_rail_lingers_before_retracting_on_another_output() {
+    let mut f = setup(1.);
+    let output = f.clarion_output(1);
+    let view = f
+        .clarion()
+        .layout
+        .monitor_for_output(&output)
+        .unwrap()
+        .view_size();
+    f.add_output(2, (1280, 800));
+    let second = f.clarion_output(2);
+    let second_view = f
+        .clarion()
+        .layout
+        .monitor_for_output(&second)
+        .unwrap()
+        .view_size();
+
+    f.clarion().clock.set_complete_instantly(true);
+    f.clarion()
+        .stage_manager_ui
+        .pointer_moved(&output, Point::from((2., view.h / 2.)));
+    let plan = f.clarion().scene_for_output(&output).ui.stage_rail;
+    assert!(!plan.is_empty(), "the first rail is out");
+    assert!(f.clarion().stage_manager_ui.reveal_amount(&output) > 0.9);
+
+    // Working on the other output schedules the hide but keeps the rail
+    // usable for the delay.
+    f.clarion().stage_manager_ui.pointer_moved(
+        &second,
+        Point::from((second_view.w / 2., second_view.h / 2.)),
+    );
+    f.clarion().scene_for_output(&output);
+    assert!(
+        f.clarion().stage_manager_ui.reveal_amount(&output) > 0.9,
+        "the previous rail lingers during the hide delay"
+    );
+
+    // Only after the delay does it retract.
+    let now = f.clarion().clock.now_unadjusted();
+    let delay = f.clarion().stage_manager_ui.tuning().hide_delay_ms;
+    f.clarion()
+        .clock
+        .set_unadjusted(now + std::time::Duration::from_millis(delay + 10));
+    assert!(f.clarion().stage_manager_ui.tick());
+    f.clarion().scene_for_output(&output);
+    assert!(
+        f.clarion().stage_manager_ui.reveal_amount(&output) < 0.1,
+        "the rail left behind on the first output retracts after the delay"
+    );
+    f.clarion().clock.set_complete_instantly(false);
+}
+
+#[test]
+fn returning_to_the_rail_cancels_the_hide_delay() {
+    let mut f = setup(1.);
+    let output = f.clarion_output(1);
+    let view = f
+        .clarion()
+        .layout
+        .monitor_for_output(&output)
+        .unwrap()
+        .view_size();
+    f.clarion().clock.set_complete_instantly(true);
+    f.clarion()
+        .stage_manager_ui
+        .pointer_moved(&output, Point::from((2., view.h / 2.)));
+    let plan = f.clarion().scene_for_output(&output).ui.stage_rail;
+    assert!(!plan.is_empty());
+
+    // Leave the rail: it stays open until the delay expires.
+    f.clarion()
+        .stage_manager_ui
+        .pointer_moved(&output, Point::from((view.w / 2., view.h / 2.)));
+    let plan = f.clarion().scene_for_output(&output).ui.stage_rail;
+    assert!(!plan.is_empty(), "the rail waits for the hide delay");
+
+    // Coming back before the deadline cancels the pending hide.
+    f.clarion()
+        .stage_manager_ui
+        .pointer_moved(&output, Point::from((2., view.h / 2.)));
+    let now = f.clarion().clock.now_unadjusted();
+    let delay = f.clarion().stage_manager_ui.tuning().hide_delay_ms;
+    f.clarion()
+        .clock
+        .set_unadjusted(now + std::time::Duration::from_millis(delay + 10));
+    assert!(
+        !f.clarion().stage_manager_ui.tick(),
+        "the canceled deadline does not retract the rail"
+    );
+    let plan = f.clarion().scene_for_output(&output).ui.stage_rail;
+    assert!(!plan.is_empty());
+    f.clarion().clock.set_complete_instantly(false);
+}
+
+#[test]
+fn closing_a_rail_card_tweens_the_survivors_towards_the_new_centre() {
+    let mut f = setup_many(1., 4);
+    let output = f.clarion_output(1);
+    let client = f.state.clients[0].id;
+    let view = f
+        .clarion()
+        .layout
+        .monitor_for_output(&output)
+        .unwrap()
+        .view_size();
+    f.clarion().update_render_elements(None);
+
+    f.clarion().clock.set_complete_instantly(true);
+    f.clarion()
+        .stage_manager_ui
+        .pointer_moved(&output, Point::from((2., view.h / 2.)));
+    let plan = f.clarion().scene_for_output(&output).ui.stage_rail;
+    assert_eq!(plan.cards.len(), 3, "three windows wait in the rail");
+    let before: Vec<(u64, f64)> = plan
+        .cards
+        .iter()
+        .map(|card| (card.core_id, card.geometry.loc.y))
+        .collect();
+    f.clarion().clock.set_complete_instantly(false);
+
+    // Close the middle card from its application side.
+    let doomed = plan.cards[1].core_id;
+    let surface = f
+        .clarion()
+        .layout
+        .windows()
+        .find_map(|(_, window)| {
+            (window.core_id() == doomed)
+                .then(|| window.toplevel().wl_surface().clone())
+        })
+        .unwrap();
+    let c = f.client(client);
+    let index = c
+        .state
+        .windows
+        .iter()
+        .position(|window| {
+            wayland_client::Proxy::id(&window.surface).protocol_id()
+                == wayland_server::Resource::id(&surface).protocol_id()
+        })
+        .unwrap();
+    let window = c.state.windows.remove(index);
+    window.xdg_toplevel.destroy();
+    window.xdg_surface.destroy();
+    window.surface.destroy();
+    let client_id = c.id;
+    f.double_roundtrip(client_id);
+    f.clarion().update_render_elements(None);
+
+    let plan = f.clarion().scene_for_output(&output).ui.stage_rail;
+    let survivors: Vec<_> = plan
+        .cards
+        .iter()
+        .filter(|card| card.interactive && card.core_id != doomed)
+        .collect();
+    assert_eq!(survivors.len(), 2);
+    for card in &survivors {
+        let old = before
+            .iter()
+            .find(|(id, _)| *id == card.core_id)
+            .unwrap()
+            .1;
+        assert!(
+            (card.geometry.loc.y - old).abs() < 2.,
+            "the survivors start in their old slots: {} vs {old}",
+            card.geometry.loc.y
+        );
+    }
+
+    let reflow_ms = f.clarion().stage_manager_ui.tuning().reflow_ms;
+    let now = f.clarion().clock.now_unadjusted();
+    f.clarion().clock.set_unadjusted(
+        now + std::time::Duration::from_millis(reflow_ms / 2),
+    );
+    let plan = f.clarion().scene_for_output(&output).ui.stage_rail;
+    let middle: Vec<(u64, f64)> = plan
+        .cards
+        .iter()
+        .filter(|card| card.interactive)
+        .map(|card| (card.core_id, card.geometry.loc.y))
+        .collect();
+
+    let now = f.clarion().clock.now_unadjusted();
+    f.clarion()
+        .clock
+        .set_unadjusted(now + std::time::Duration::from_millis(reflow_ms));
+    let plan = f.clarion().scene_for_output(&output).ui.stage_rail;
+    for card in plan.cards.iter().filter(|card| card.interactive) {
+        let old = before
+            .iter()
+            .find(|(id, _)| *id == card.core_id)
+            .unwrap()
+            .1;
+        let mid = middle
+            .iter()
+            .find(|(id, _)| *id == card.core_id)
+            .unwrap()
+            .1;
+        assert!(
+            (mid - old).abs() > 0.5 && (card.geometry.loc.y - mid).abs() > 0.5,
+            "card {} passes through the tween before settling: {old} -> {mid} -> {}",
+            card.core_id,
+            card.geometry.loc.y
+        );
+        assert!(
+            (card.geometry.loc.y - old).abs() > 0.5,
+            "the card reaches a new re-centred slot"
+        );
+    }
 }

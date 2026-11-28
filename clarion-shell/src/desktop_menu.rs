@@ -28,9 +28,9 @@ pub(crate) fn context_menu_height(selected: bool, image: bool, entry: bool) -> f
         // Open, Open With, Info, Quick Look, Trash, Show in Files.
         (6, 2)
     } else if selected {
-        (11 + usize::from(image), 4)
+        (12 + usize::from(image), 4)
     } else {
-        (5, 1)
+        (6, 1)
     };
     DESKTOP_MENU_PADDING * 2.
         + rows as f32 * DESKTOP_MENU_ROW_H
@@ -413,6 +413,12 @@ impl DesktopMenuView {
             menu = menu.child(self.separator("desktop-menu-separator-2"));
         }
         menu.child(self.row(
+            "desktop-auto-arrange",
+            "自动整理",
+            ("view-grid-symbolic", "grid.svg"),
+            |desktop, _, cx| desktop.auto_arrange(cx),
+        ))
+        .child(self.row(
             "desktop-new-folder",
             "新建文件夹…",
             ("folder-new-symbolic", "menu-folder-plus.svg"),

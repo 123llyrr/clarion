@@ -22,7 +22,6 @@ pub(crate) fn test_host(
         desktop: Default::default(),
         system: Default::default(),
         tiling_mode: clarion_ipc::TilingMode::Scrolling,
-        stage_manager: false,
         power_profile_pending: None,
         power_profile_epoch: 0,
         battery_charge_limit: None,

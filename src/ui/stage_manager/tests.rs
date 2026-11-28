@@ -229,3 +229,45 @@ fn a_custom_tuning_changes_the_rail_without_touching_the_state_machine() {
     assert!((gap(&default) - 16.).abs() < 0.01);
     assert!((gap(&tuned) - 40.).abs() < 0.01);
 }
+
+#[test]
+fn the_close_badge_is_a_premultiplied_disc_with_a_white_cross() {
+    let px = 44;
+    let image = super::render::close_button_image(px);
+    assert_eq!(image.len(), (px * px * 4) as usize);
+    let at = |x: i32, y: i32| {
+        let index = ((y * px + x) * 4) as usize;
+        [
+            image[index],
+            image[index + 1],
+            image[index + 2],
+            image[index + 3],
+        ]
+    };
+
+    assert_eq!(at(0, 0)[3], 0, "the badge corner stays transparent");
+    let centre = at(px / 2, px / 2);
+    assert!(centre[3] > 200, "the cross is opaque: {centre:?}");
+    assert!(
+        centre[0] > 200 && centre[1] > 200 && centre[2] > 200,
+        "the cross is white (BGRA): {centre:?}"
+    );
+
+    // Left of the centre, inside the disc but away from both cross arms.
+    let disc = at(px / 2 - px / 6, px / 2);
+    assert!(
+        (f32::from(disc[3]) / 255. - 0.5).abs() < 0.03,
+        "the disc background sits at half opacity: {disc:?}"
+    );
+    assert!(
+        disc[0] < 80 && disc[1] < 80 && disc[2] < 80,
+        "the disc stays dark: {disc:?}"
+    );
+    // Premultiplied: no colour channel exceeds the alpha.
+    for pixel in image.chunks_exact(4) {
+        assert!(
+            pixel[..3].iter().all(|channel| *channel <= pixel[3]),
+            "badge pixels are premultiplied: {pixel:?}"
+        );
+    }
+}

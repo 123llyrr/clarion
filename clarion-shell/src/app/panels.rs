@@ -81,8 +81,8 @@ pub(crate) const CONTROLS_PADDING: f32 = 14.;
 pub(crate) const CONTROLS_RADIUS: f32 = 27.;
 /// The settings tab above the control center. Both the painted silhouette and
 /// the hit target read these, so the two cannot drift apart.
-pub(crate) const CONTROLS_SETTINGS_WIDTH: f32 = 152.;
-pub(crate) const CONTROLS_SETTINGS_HEIGHT: f32 = 42.;
+pub(crate) const CONTROLS_SETTINGS_WIDTH: f32 = 96.;
+pub(crate) const CONTROLS_SETTINGS_HEIGHT: f32 = 30.;
 /// The long settings pill floats fully above the sheet with a seam of air all
 /// the way round; it is a separate glass shape, not part of the panel outline.
 pub(crate) const CONTROLS_SETTINGS_GAP: f32 = 6.;
@@ -146,6 +146,9 @@ pub(crate) fn dock_menu_text_content_height(state: &ViewState, id: &str) -> f32 
     }
     if app.is_some_and(|app| !app.windows.is_empty()) {
         rows += 1.;
+    }
+    if let Some(entry) = state.catalog.get(id) {
+        rows += entry.actions.len() as f32;
     }
     let separator = if state.dock_recents.is_empty() { 0. } else { 1. };
     if separator > 0. {
@@ -1193,7 +1196,13 @@ mod tests {
         let popup = controls
             .popup
             .expect("the control center reports its popup");
-        assert_eq!(popup.size, size(px(399.), px(694.)));
+        assert_eq!(
+            popup.size,
+            size(
+                px(399.),
+                px(646. + CONTROLS_SETTINGS_HEIGHT + CONTROLS_SETTINGS_GAP)
+            )
+        );
         assert_eq!(f32::from(popup.origin.x), 1440. - 399. - 12.);
 
         let notifications = placement(&state, &Panel::Notifications, 1440., 1600.);

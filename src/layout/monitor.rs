@@ -169,10 +169,19 @@ pub struct Monitor<W: LayoutElement> {
     stage_geometry: RefCell<stage::StageGeometryCache>,
     /// Windows hidden from the ordinary composition while Stage Manager owns
     /// the workspace; the rail draws their live thumbnails instead.
-    stage_hidden: Vec<u64>,
+    pub(super) stage_hidden: Vec<u64>,
     /// Output-space rects of those windows, so the desktop underneath does not
     /// take their clicks.
     stage_hidden_rects: Vec<Rectangle<f64, Logical>>,
+    /// Stage Manager config state at the last reconciliation, so the next one
+    /// can tell a switch-on from a steady state.
+    pub(super) stage_manager_on: bool,
+    /// Window on stage and its rendered rect at the last reconciliation. Used
+    /// to start the collect animation from where it was actually visible.
+    pub(super) stage_previous_active: Option<(u64, Rectangle<f64, Logical>)>,
+    /// Windows kept hidden while their release animation grows them back to
+    /// the ordinary layout.
+    pub(super) stage_restoring: Vec<u64>,
 }
 
 #[derive(Debug)]
@@ -452,6 +461,9 @@ impl<W: LayoutElement> Monitor<W> {
             stage_geometry: RefCell::new(None),
             stage_hidden: Vec::new(),
             stage_hidden_rects: Vec::new(),
+            stage_manager_on: options.overview.stage_manager.on,
+            stage_previous_active: None,
+            stage_restoring: Vec::new(),
         }
     }
 
@@ -2682,6 +2694,11 @@ impl<W: LayoutElement> Monitor<W> {
     #[cfg(test)]
     pub(crate) fn stage_hidden(&self) -> &[u64] {
         &self.stage_hidden
+    }
+
+    /// Whether Stage Manager currently parks this window off the stage.
+    pub(crate) fn stage_hidden_contains(&self, core_id: u64) -> bool {
+        self.stage_hidden.contains(&core_id)
     }
 
     /// Hide windows from the ordinary composition while Stage Manager owns

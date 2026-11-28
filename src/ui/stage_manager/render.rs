@@ -1,6 +1,10 @@
 //! Offscreen card textures and the mesh render path for the Stage Manager
 //! rail.
 
+use smithay::backend::allocator::Fourcc;
+use smithay::backend::renderer::element::memory::{
+    MemoryRenderBuffer, MemoryRenderBufferRenderElement,
+};
 use smithay::backend::renderer::element::utils::{
     Relocate, RelocateRenderElement, RescaleRenderElement,
 };
@@ -9,7 +13,7 @@ use smithay::backend::renderer::gles::{GlesRenderer, GlesTexture};
 use smithay::backend::renderer::utils::CommitCounter;
 use clarion_config::CornerRadius;
 use smithay::output::Output;
-use smithay::utils::{Logical, Point, Rectangle, Scale, Size};
+use smithay::utils::{Logical, Point, Rectangle, Scale, Size, Transform};
 
 use crate::clarion_render_elements;
 use crate::layout::scene_source::WindowLookup;
@@ -32,6 +36,7 @@ clarion_render_elements! {
         ClippedThumbnail =
             RelocateRenderElement<RescaleRenderElement<ClippedSurfaceRenderElement<R>>>,
         Mesh = MeshRenderElement,
+        Button = MemoryRenderBufferRenderElement<R>,
     }
 }
 
@@ -76,18 +81,73 @@ impl StageManagerUi {
         }
         let output_scale = output.current_scale().fractional_scale();
 
+        // The close badge is upright in screen space and must sit above the
+        // affine card mesh. Scene passes are front-to-back, so it is pushed
+        // before the cards.
+        self.render_close_buttons(plan, output_scale, &mut ctx, push);
+        let mut meshed = false;
         if let Some(mut gles) = ctx.as_gles() {
             if MeshRenderElement::is_available(gles.renderer) {
                 self.render_cards_gles(plan, output_scale, windows, &mut gles, push);
-                return;
+                meshed = true;
             }
         }
-        if let Some(mut native) = ctx.as_native() {
-            self.render_cards_native(plan, output_scale, windows, &mut native, push);
-            return;
+        if !meshed {
+            if let Some(mut native) = ctx.as_native() {
+                self.render_cards_native(plan, output_scale, windows, &mut native, push);
+                meshed = true;
+            }
         }
         // Renderers without mesh support fall back to a flat, clipped card.
-        self.render_cards_flat(plan, output_scale, windows, &mut ctx, push);
+        if !meshed {
+            self.render_cards_flat(plan, output_scale, windows, &mut ctx, push);
+        }
+    }
+
+    /// Draw the hovered card's close badge above the mesh. The glyph is
+    /// pre-rasterised once per physical edge length.
+    fn render_close_buttons<R: ClarionRenderer>(
+        &self,
+        plan: &StageRailPlan,
+        output_scale: f64,
+        ctx: &mut RenderCtx<'_, R>,
+        push: &mut dyn FnMut(StageRailRenderElement<R>),
+    ) {
+        for card in &plan.cards {
+            let Some(close) = card.close else {
+                continue;
+            };
+            let alpha = plan.alpha * card.alpha * close.alpha;
+            if alpha <= 0.01 {
+                continue;
+            }
+            let size = self.tuning.close_button_size;
+            let px = (size * output_scale).round().max(8.) as i32;
+            let buffer = {
+                let mut cache = self.close_buttons.borrow_mut();
+                cache
+                    .entry(px)
+                    .or_insert_with(|| close_button_buffer(px))
+                    .clone()
+            };
+            let location = close.rect.loc.to_physical_precise_round(output_scale);
+            let src = Rectangle::from_size(Size::from((f64::from(px), f64::from(px))));
+            let glyph_size = Size::from((size.round() as i32, size.round() as i32));
+            match MemoryRenderBufferRenderElement::from_buffer(
+                ctx.renderer,
+                location,
+                &buffer,
+                Some(alpha),
+                Some(src),
+                Some(glyph_size),
+                Kind::Unspecified,
+            ) {
+                Ok(element) => push(StageRailRenderElement::Button(element)),
+                Err(error) => {
+                    tracing::warn!("stage card close button import failed: {error:?}");
+                }
+            }
+        }
     }
 
     fn render_cards_gles<R: ClarionRenderer>(
@@ -459,3 +519,74 @@ fn collect_card_elements<R: ClarionRenderer>(
     elements
 }
 
+
+/// Rasterise the close badge: a translucent dark disc with a white cross.
+///
+/// The bytes are premultiplied BGRA, matching `Fourcc::Argb8888` in memory.
+pub(super) fn close_button_image(px: i32) -> Vec<u8> {
+    let px = px.max(8);
+    let size = px as f64;
+    let centre = size / 2.;
+    let radius = centre - 0.75;
+    let arm = radius * 0.44;
+    let half_stroke = (size * 0.05).max(0.9);
+    let diagonal = std::f64::consts::FRAC_1_SQRT_2;
+    let (x0, y0) = (centre - arm * diagonal, centre - arm * diagonal);
+    let (x1, y1) = (centre + arm * diagonal, centre + arm * diagonal);
+    let (x2, y2) = (centre + arm * diagonal, centre - arm * diagonal);
+    let (x3, y3) = (centre - arm * diagonal, centre + arm * diagonal);
+    let disc = (0.10_f64, 0.10, 0.12);
+    let disc_alpha = 0.5;
+    let cross = (1.0_f64, 1.0, 1.0);
+    let cross_alpha = 0.95;
+
+    let mut pixels = Vec::with_capacity((px * px * 4) as usize);
+    for y in 0..px {
+        for x in 0..px {
+            let sx = f64::from(x) + 0.5;
+            let sy = f64::from(y) + 0.5;
+            let dist = ((sx - centre).powi(2) + (sy - centre).powi(2)).sqrt();
+            let a_disc = (radius - dist + 0.5).clamp(0., 1.) * disc_alpha;
+            let a_cross = (half_stroke + 0.5
+                - segment_distance(sx, sy, x0, y0, x1, y1)
+                    .min(segment_distance(sx, sy, x2, y2, x3, y3)))
+            .clamp(0., 1.)
+                * cross_alpha;
+            // Source-over: the cross sits on top of the disc.
+            let a = a_cross + a_disc * (1. - a_cross);
+            let channel = |base: f64, over: f64| {
+                (((over * a_cross + base * a_disc * (1. - a_cross)) * 255.).round()
+                    .clamp(0., 255.)) as u8
+            };
+            let b = channel(disc.2, cross.2);
+            let g = channel(disc.1, cross.1);
+            let r = channel(disc.0, cross.0);
+            pixels.extend_from_slice(&[b, g, r, (a * 255.).round().clamp(0., 255.) as u8]);
+        }
+    }
+    pixels
+}
+
+fn close_button_buffer(px: i32) -> MemoryRenderBuffer {
+    MemoryRenderBuffer::from_slice(
+        &close_button_image(px),
+        Fourcc::Argb8888,
+        (px, px),
+        1,
+        Transform::Normal,
+        None,
+    )
+}
+
+/// Distance from `(px, py)` to the segment `(ax, ay)..(bx, by)`.
+fn segment_distance(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
+    let (dx, dy) = (bx - ax, by - ay);
+    let length_sq = dx * dx + dy * dy;
+    let t = if length_sq <= f64::EPSILON {
+        0.
+    } else {
+        (((px - ax) * dx + (py - ay) * dy) / length_sq).clamp(0., 1.)
+    };
+    let (cx, cy) = (ax + dx * t, ay + dy * t);
+    ((px - cx).powi(2) + (py - cy).powi(2)).sqrt()
+}

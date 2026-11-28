@@ -208,6 +208,7 @@ fn startup_wm_class_matches_toolkit_specific_app_ids() {
         icon_name: None,
         startup_wm_class: Some("mihomo-party".into()),
         mime_types: Vec::new(),
+        actions: Vec::new(),
     };
     assert!(
         super::window_matches_app(&window, &app),

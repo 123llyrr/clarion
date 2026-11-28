@@ -2175,6 +2175,11 @@ pub enum Event {
         /// The new state of the overview.
         is_open: bool,
     },
+    /// Stage Manager was switched on or off.
+    StageManagerChanged {
+        /// Whether Stage Manager is now on.
+        on: bool,
+    },
     /// The configuration was reloaded.
     ///
     /// You will always receive this event when connecting to the event stream, indicating the last

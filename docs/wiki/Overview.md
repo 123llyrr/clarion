@@ -61,10 +61,17 @@ edge, showing live thumbnails as uniformly scaled copies of each window. The
 cards rest turned into the screen and turn partway toward you on hover; the
 strip reads as one rotated plane. When the strip is taller than 70% of the
 working area it scrolls as an infinite ring, with the top and bottom cards
-fading out; the wheel or Up/Down scrolls it. Click a thumbnail to swap windows:
-the current window shrinks and folds into the rail while the clicked window
-takes the stage and grows into place. The rail closes when the pointer leaves
-the reveal zone.
+fading out; the wheel or Up/Down scrolls it. Hovering a thumbnail also shows a
+close badge at its top-right corner; clicking the badge closes that window
+without swapping the stage. Click a thumbnail elsewhere to swap windows: the
+current window shrinks and folds into the rail while the clicked window takes
+the stage and grows into place. Opening a new window, or switching Stage
+Manager on, shrinks every window that leaves the stage into its thumbnail in
+the rail instead of hiding it abruptly; switching Stage Manager off grows the
+collected windows back out of the rail. Closing a collected window slides the
+remaining thumbnails toward the new centre. The rail stays open for a few
+seconds after the pointer leaves, including when the pointer moves to another
+display, so it does not vanish while you are working elsewhere.
 
 Window geometry, tiling layout, input coordinates and the wallpaper are never
 changed; no window is minimized, so the Dock stays clean. The overview, Expo and
@@ -80,6 +87,18 @@ overview {
     }
 }
 ```
+
+### Desktop
+
+The desktop shows the files in the session's desktop folder. Icons can be
+dragged to new grid positions and multi-selected files move as a group; the
+saved order lives beside the Shell's other preferences, and **自动整理** in the
+desktop context menu restores the default folder-first alphabetical grid.
+Dropping a dragged icon onto a folder moves it inside.
+
+File drags are native: icons can be dragged from the desktop into other
+applications, and files or folders dragged in from another application are
+copied onto the desktop, or into the folder under the pointer.
 
 ### Configuration
 

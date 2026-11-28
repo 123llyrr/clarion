@@ -69,6 +69,28 @@ impl Fixture {
         extra: &[&str],
         mime: &str,
     ) -> Self {
+        Self::with_mixed_apps_mime_extra(cx, animate_launch, pinned, extra, mime, "")
+    }
+
+    fn with_action_app(cx: &mut TestAppContext, actions: &str) -> Self {
+        Self::with_mixed_apps_mime_extra(
+            cx,
+            false,
+            &[APP_ID],
+            &[],
+            "text/plain;",
+            actions,
+        )
+    }
+
+    fn with_mixed_apps_mime_extra(
+        cx: &mut TestAppContext,
+        animate_launch: bool,
+        pinned: &[&str],
+        extra: &[&str],
+        mime: &str,
+        desktop_extra: &str,
+    ) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let applications = directory.path().join("data/applications");
         std::fs::create_dir_all(&applications).unwrap();
@@ -76,7 +98,7 @@ impl Fixture {
             std::fs::write(
                 applications.join(id),
                 format!(
-                    "[Desktop Entry]\nType=Application\nDBusActivatable=true\nName={id}\nCategories=Utility;\nMimeType={mime}\n"
+                    "[Desktop Entry]\nType=Application\nDBusActivatable=true\nName={id}\nCategories=Utility;\nMimeType={mime}\n{desktop_extra}"
                 ),
             )
             .unwrap();
@@ -2582,6 +2604,45 @@ fn the_right_click_menu_opens_dock_settings(cx: &mut TestAppContext) {
         }
     }
     assert!(opened, "the menu opens settings on the Dock pane");
+}
+
+#[gpui::test]
+fn the_right_click_menu_lists_desktop_actions(cx: &mut TestAppContext) {
+    let fixture = Fixture::with_action_app(
+        cx,
+        "Actions=new;settings;\n[Desktop Action new]\nName=New Window\nExec=true --new-window\n[Desktop Action settings]\nName=Settings\nExec=true --settings\n",
+    );
+    fixture.host.update(cx, |host, cx| {
+        host.handle(Action::Panel(Panel::Dock(APP_ID.into())), cx);
+    });
+    fixture.visual.run_until_parked();
+    let popup = fixture
+        .visual
+        .cx
+        .update(|cx| testing::popup(&fixture.host, cx));
+    let mut panel = VisualTestContext::from_window(*popup, cx);
+    panel.update(|window, _| {
+        window.activate_window();
+        window.refresh();
+    });
+    panel.run_until_parked();
+    let first = panel
+        .debug_bounds("dock-action-org.clarion.DockFixture.desktop-0")
+        .expect("the first desktop action is painted");
+    let second = panel
+        .debug_bounds("dock-action-org.clarion.DockFixture.desktop-1")
+        .expect("the second desktop action is painted");
+    assert!(
+        first.origin.y < second.origin.y,
+        "actions follow their Actions= order"
+    );
+    panel.simulate_click(first.center(), Modifiers::default());
+    fixture.visual.run_until_parked();
+    assert!(matches!(
+        fixture.commands.try_recv(),
+        Ok(backend::Command::LaunchDesktopAction(path, action))
+            if action == "new" && path.ends_with(APP_ID)
+    ));
 }
 
 #[gpui::test]

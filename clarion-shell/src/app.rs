@@ -112,6 +112,8 @@ pub enum Action {
     OnOutput(String, Box<Action>),
     Close,
     Launch(String),
+    /// Run one reusable `[Desktop Action ...]` entry from a desktop file.
+    RunDesktopEntry { app: String, action: String },
     Focus(u64),
     Minimize(u64),
     CloseWindow(u64),
@@ -409,9 +411,7 @@ pub struct Host {
     /// The tiling mode the control center button last asked for. The compositor
     /// has no readable state for it, so the shell keeps the optimistic toggle.
     pub tiling_mode: clarion_ipc::TilingMode,
-    /// Stage Manager is a runtime compositor toggle; keep the optimistic state
-    /// so the control center button can show it.
-    pub stage_manager: bool,
+
     /// The profile the user just picked, kept until the worker reads the
     /// platform back. Stale heartbeat snapshots cannot undo it meanwhile.
     power_profile_pending: Option<PowerProfile>,
@@ -583,7 +583,6 @@ pub fn run(options: Options) -> anyhow::Result<()> {
                 desktop: Default::default(),
                 system: Default::default(),
                 tiling_mode: clarion_ipc::TilingMode::Scrolling,
-                stage_manager: false,
                 power_profile_pending: None,
                 power_profile_epoch: 0,
                 battery_charge_limit: None,
@@ -781,7 +780,7 @@ impl Host {
             desktop: self.desktop.clone(),
             system: self.system.clone(),
             tiling_mode: self.tiling_mode,
-            stage_manager: self.stage_manager,
+            stage_manager: self.desktop.stage_manager,
             power_profile_pending: self.power_profile_pending,
             battery_charge_limit: self.battery_charge_limit,
             catalog: self.catalog.clone(),
@@ -1999,6 +1998,16 @@ impl Host {
                     self.close(cx);
                 }
             }
+            Action::RunDesktopEntry { app, action } => {
+                if let Some(entry) = self.catalog.get(&app) {
+                    self.auto_hidden = false;
+                    let _ = self.backend.send(backend::Command::LaunchDesktopAction(
+                        entry.desktop_file.clone(),
+                        action,
+                    ));
+                    self.close(cx);
+                }
+            }
             Action::Focus(id) => {
                 self.core(CoreAction::FocusWindow { id });
                 self.close(cx);
@@ -2272,7 +2281,8 @@ impl Host {
                 self.save(cx);
             }
             Action::ToggleStageManager => {
-                self.stage_manager = !self.stage_manager;
+                // The compositor owns this toggle; its event stream drives
+                // the control center, so settings and shortcuts stay in sync.
                 self.core(CoreAction::ToggleStageManager {});
             }
             Action::ReduceMotion(value) => {

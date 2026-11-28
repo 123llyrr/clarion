@@ -56,6 +56,8 @@ pub struct DesktopSnapshot {
     pub outputs: HashMap<String, Output>,
     pub keyboard_layouts: Option<KeyboardLayouts>,
     pub reduced_motion: Option<bool>,
+    /// Compositor Stage Manager toggle, mirrored from the event stream.
+    pub stage_manager: bool,
     pub capabilities: Vec<String>,
 }
 
@@ -204,6 +206,8 @@ pub enum Command {
         y: f64,
     },
     LaunchDesktop(PathBuf),
+    /// Run one `[Desktop Action ...]` entry from the desktop file.
+    LaunchDesktopAction(PathBuf, String),
     LaunchDesktopWithPaths(PathBuf, Vec<PathBuf>),
     OpenPath(PathBuf),
     /// Move one path to the desktop trash.
@@ -552,6 +556,7 @@ fn snapshot(state: &EventStreamState, base: &DesktopSnapshot) -> DesktopSnapshot
     snapshot.windows.sort_by_key(|window| window.id);
     snapshot.keyboard_layouts = state.keyboard_layouts.keyboard_layouts.clone();
     snapshot.reduced_motion = state.reduced_motion.enabled.or(base.reduced_motion);
+    snapshot.stage_manager = state.stage_manager.on;
     snapshot
 }
 
@@ -757,6 +762,21 @@ fn perform(
                 "Invalid desktop entry path"
             );
             clarion_launcher::launch::launch_desktop_file(&path, &options.environment)?;
+        }
+        Command::LaunchDesktopAction(path, action) => {
+            anyhow::ensure!(
+                path.is_absolute() && path.extension().is_some_and(|ext| ext == "desktop"),
+                "Invalid desktop entry path"
+            );
+            anyhow::ensure!(
+                !action.is_empty() && action.len() <= 128,
+                "Invalid desktop action"
+            );
+            clarion_launcher::launch::launch_desktop_action(
+                &path,
+                &action,
+                &options.environment,
+            )?;
         }
         Command::LaunchDesktopWithPaths(path, files) => {
             anyhow::ensure!(
@@ -2178,6 +2198,7 @@ mod tests {
             },
         });
         state.apply(clarion_ipc::Event::ReducedMotionChanged { enabled: true });
+        state.apply(clarion_ipc::Event::StageManagerChanged { on: true });
         let old = snapshot(
             &state,
             &DesktopSnapshot {
@@ -2188,6 +2209,7 @@ mod tests {
         );
         assert!(old.keyboard_layouts.is_some());
         assert_eq!(old.reduced_motion, Some(true));
+        assert!(old.stage_manager, "the compositor toggle reaches the Shell");
         let fresh = snapshot(
             &EventStreamState::default(),
             &DesktopSnapshot {
@@ -2197,6 +2219,7 @@ mod tests {
         );
         assert!(fresh.keyboard_layouts.is_none());
         assert!(fresh.reduced_motion.is_none());
+        assert!(!fresh.stage_manager);
         assert!(fresh.windows.is_empty());
         assert!(fresh.outputs.is_empty());
     }

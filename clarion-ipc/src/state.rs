@@ -44,6 +44,9 @@ pub struct EventStreamState {
     /// State of the overview.
     pub overview: OverviewState,
 
+    /// State of Stage Manager.
+    pub stage_manager: StageManagerState,
+
     /// State of the config.
     pub config: ConfigState,
 
@@ -83,6 +86,13 @@ pub struct KeyboardLayoutsState {
 pub struct OverviewState {
     /// Whether the overview is currently open.
     pub is_open: bool,
+}
+
+/// Stage Manager state communicated over the event stream.
+#[derive(Debug, Default)]
+pub struct StageManagerState {
+    /// Whether the compositor's Stage Manager toggle is on.
+    pub on: bool,
 }
 
 /// The config state communicated over the event stream.
@@ -140,6 +150,7 @@ impl EventStreamStatePart for EventStreamState {
         events.extend(self.windows.replicate());
         events.extend(self.keyboard_layouts.replicate());
         events.extend(self.overview.replicate());
+        events.extend(self.stage_manager.replicate());
         events.extend(self.config.replicate());
         events.extend(self.casts.replicate());
         events.extend(self.touchpad.replicate());
@@ -152,6 +163,7 @@ impl EventStreamStatePart for EventStreamState {
         let event = self.windows.apply(event)?;
         let event = self.keyboard_layouts.apply(event)?;
         let event = self.overview.apply(event)?;
+        let event = self.stage_manager.apply(event)?;
         let event = self.config.apply(event)?;
         let event = self.casts.apply(event)?;
         let event = self.touchpad.apply(event)?;
@@ -318,6 +330,20 @@ impl EventStreamStatePart for OverviewState {
             Event::OverviewOpenedOrClosed { is_open } => {
                 self.is_open = is_open;
             }
+            event => return Some(event),
+        }
+        None
+    }
+}
+
+impl EventStreamStatePart for StageManagerState {
+    fn replicate(&self) -> Vec<Event> {
+        vec![Event::StageManagerChanged { on: self.on }]
+    }
+
+    fn apply(&mut self, event: Event) -> Option<Event> {
+        match event {
+            Event::StageManagerChanged { on } => self.on = on,
             event => return Some(event),
         }
         None

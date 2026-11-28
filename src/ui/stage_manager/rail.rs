@@ -42,12 +42,24 @@ pub struct StageRailTuning {
     pub reveal_ms: u64,
     pub flip_ms: u64,
     pub fly_ms: u64,
+    /// Duration of the shrink-into-the-rail animation.
+    pub collect_ms: u64,
+    /// Duration of the expand-out-of-the-rail animation.
+    pub restore_ms: u64,
+    /// Duration of the survivor re-centering when a card leaves or joins
+    /// the strip.
+    pub reflow_ms: u64,
+    /// How long an open strip lingers after the pointer leaves before it
+    /// retracts.
+    pub hide_delay_ms: u64,
     pub hover_ms: u64,
     pub scroll_ms: u64,
     /// Minimum time between offscreen card-texture redraws while the rail is
     /// open. The mesh still moves every frame; only the window content is
     /// refreshed at this cadence.
     pub texture_interval_ms: u64,
+    /// Diameter of the hovered card's close button, in logical pixels.
+    pub close_button_size: f64,
 }
 
 impl Default for StageRailTuning {
@@ -72,9 +84,14 @@ impl Default for StageRailTuning {
             reveal_ms: 520,
             flip_ms: 260,
             fly_ms: 340,
+            collect_ms: 560,
+            restore_ms: 560,
+            reflow_ms: 280,
+            hide_delay_ms: 5000,
             hover_ms: 170,
             scroll_ms: 260,
             texture_interval_ms: 100,
+            close_button_size: 28.,
         }
     }
 }

@@ -193,6 +193,9 @@ const CLEAR_COLOR_LOCKED: [f32; 4] = [0.3, 0.1, 0.1, 1.];
 // should be ~1.995 seconds.
 const FRAME_CALLBACK_THROTTLE: Option<Duration> = Some(Duration::from_millis(995));
 
+/// Flights grouped by output for the rail collect/restore handoff.
+type OutputFlights = HashMap<Output, Vec<(u64, Rectangle<f64, Logical>)>>;
+
 pub struct Clarion {
     pub config: Rc<RefCell<Config>>,
 
@@ -467,6 +470,9 @@ pub struct Clarion {
 
     pub window_mru_ui: WindowMruUi,
     pub stage_manager_ui: crate::ui::stage_manager::StageManagerUi,
+    /// Wakes the compositor when the rail's hide delay expires.
+    pub stage_manager_hide_timer: Option<RegistrationToken>,
+    pub stage_manager_hide_deadline: Option<Duration>,
     /// Output whose stage swap is still animating; its windows are unhidden
     /// when the animation finishes.
     pub stage_swap_output: Option<Output>,
@@ -3476,6 +3482,8 @@ impl Clarion {
 
             window_mru_ui,
             stage_manager_ui,
+            stage_manager_hide_timer: None,
+            stage_manager_hide_deadline: None,
             stage_swap_output: None,
             pending_mru_commit: None,
 
@@ -5239,6 +5247,58 @@ impl Clarion {
         }
     }
 
+    /// Pointer handling for the Stage Manager rail. The rail keeps itself
+    /// open for a delay after the pointer leaves; this wrapper also arms the
+    /// timer that wakes the compositor when that delay expires.
+    pub fn stage_manager_pointer_moved(
+        &mut self,
+        output: &Output,
+        pos: Point<f64, Logical>,
+    ) -> bool {
+        let mut changed = self.stage_manager_ui.tick();
+        changed |= self.stage_manager_ui.pointer_moved(output, pos);
+        self.schedule_stage_manager_hide();
+        changed
+    }
+
+    pub fn stage_manager_pointer_left(&mut self) -> bool {
+        let mut changed = self.stage_manager_ui.tick();
+        changed |= self.stage_manager_ui.pointer_left();
+        self.schedule_stage_manager_hide();
+        changed
+    }
+
+    fn schedule_stage_manager_hide(&mut self) {
+        let deadline = self.stage_manager_ui.next_hide_deadline();
+        if deadline == self.stage_manager_hide_deadline
+            && (deadline.is_none() || self.stage_manager_hide_timer.is_some())
+        {
+            return;
+        }
+        if let Some(token) = self.stage_manager_hide_timer.take() {
+            self.event_loop.remove(token);
+        }
+        self.stage_manager_hide_deadline = deadline;
+        let Some(deadline) = deadline else {
+            return;
+        };
+        let remaining = deadline.saturating_sub(self.stage_manager_ui.now_unadjusted());
+        let timer = Timer::from_duration(remaining);
+        match self.event_loop.insert_source(timer, |_, _, state| {
+            state.clarion.stage_manager_hide_timer = None;
+            state.clarion.stage_manager_hide_deadline = None;
+            if state.clarion.stage_manager_ui.tick() {
+                state.clarion.queue_redraw_all();
+            }
+            // Another output may still have a later deadline.
+            state.clarion.schedule_stage_manager_hide();
+            TimeoutAction::Drop
+        }) {
+            Ok(token) => self.stage_manager_hide_timer = Some(token),
+            Err(error) => warn!("error scheduling Stage Manager hide: {error:?}"),
+        }
+    }
+
     pub fn advance_animations(&mut self) {
         let _span = clarion_tracy_span!("Clarion::advance_animations");
 
@@ -5264,6 +5324,18 @@ impl Clarion {
     }
 
     pub fn update_render_elements(&mut self, output: Option<&Output>) {
+        // Released windows stay hidden until their expand animation lands;
+        // switching Stage Manager back on cancels any flight in progress.
+        if self.layout.stage_manager_is_on() {
+            self.stage_manager_ui.cancel_restores();
+        } else {
+            let outputs: Vec<Output> = self.output_state.keys().cloned().collect();
+            for restore_output in outputs {
+                if self.stage_manager_ui.restore_finished(&restore_output) {
+                    self.layout.stage_manager_restore_done(&restore_output);
+                }
+            }
+        }
         // Stage swap cleanup runs every frame, not only on input events: the
         // hidden outgoing window must come back as soon as the flight lands.
         if let Some(swap_output) = self.stage_swap_output.clone() {
@@ -5275,6 +5347,36 @@ impl Clarion {
         }
         self.update_xray_render_elements(output);
         self.layout.update_render_elements(output);
+        // Windows that just left the stage shrink into the rail instead of
+        // disappearing between frames.
+        let collect = self.layout.take_stage_collect();
+        if !collect.is_empty() {
+            let mut by_output: OutputFlights = HashMap::new();
+            for (collect_output, core_id, from) in collect {
+                by_output
+                    .entry(collect_output)
+                    .or_default()
+                    .push((core_id, from));
+            }
+            for (collect_output, windows) in by_output {
+                self.stage_manager_ui.begin_collect(&collect_output, &windows);
+                self.queue_redraw(&collect_output);
+            }
+        }
+        let restore = self.layout.take_stage_restore();
+        if !restore.is_empty() {
+            let mut by_output: OutputFlights = HashMap::new();
+            for (restore_output, core_id, to) in restore {
+                by_output
+                    .entry(restore_output)
+                    .or_default()
+                    .push((core_id, to));
+            }
+            for (restore_output, windows) in by_output {
+                self.stage_manager_ui.begin_restore(&restore_output, &windows);
+                self.queue_redraw(&restore_output);
+            }
+        }
         for (out, state) in &mut self.output_state {
             if output.is_none_or(|output| out == output) {
                 crate::scene::lifecycle::update_transition(out, state.screen_transition.as_mut());
@@ -5337,6 +5439,18 @@ impl Clarion {
     /// into the rail, and the rail stays open while the pointer remains inside
     /// it.
     pub fn stage_manager_click(&mut self, output: &Output, pos: Point<f64, Logical>) -> bool {
+        // The close badge wins over the card swap: clicking it must not bring
+        // the window on stage on the way out.
+        if let Some(core_id) = self.stage_manager_ui.close_at(output, pos) {
+            let window = self
+                .layout
+                .windows()
+                .find_map(|(_, window)| (window.core_id() == core_id).then_some(window));
+            if let Some(window) = window {
+                window.toplevel().send_close();
+            }
+            return true;
+        }
         let Some(core_id) = self.stage_manager_ui.card_at(output, pos) else {
             return false;
         };

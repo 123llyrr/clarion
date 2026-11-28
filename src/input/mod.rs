@@ -3677,8 +3677,7 @@ impl State {
             let before = self.clarion.stage_manager_ui.hovered(&output);
             if self
                 .clarion
-                .stage_manager_ui
-                .pointer_moved(&output, pos_within_output)
+                .stage_manager_pointer_moved(&output, pos_within_output)
             {
                 self.clarion.queue_redraw_all();
             }
@@ -3693,7 +3692,7 @@ impl State {
                     .cursor_manager
                     .set_cursor_image(CursorImageStatus::Named(icon));
             }
-        } else if self.clarion.stage_manager_ui.pointer_left() {
+        } else if self.clarion.stage_manager_pointer_left() {
             self.clarion.queue_redraw_all();
         }
 

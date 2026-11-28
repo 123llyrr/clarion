@@ -290,6 +290,92 @@ pub fn launch_desktop_file(path: &Path, env: &HashMap<String, String>) -> Result
     launch_with_runner(path, &[], env, &mut SystemRunner)
 }
 
+/// Launch one reusable `[Desktop Action ...]` entry from a desktop file.
+///
+/// GIO's `launch` subcommand has no action selector, so the action's `Exec`
+/// line is expanded and started as an argv vector (never through a shell).
+pub fn launch_desktop_action(
+    path: &Path,
+    action_id: &str,
+    env: &HashMap<String, String>,
+) -> Result<()> {
+    launch_desktop_action_with_runner(path, action_id, env, &mut SystemRunner)
+}
+
+fn launch_desktop_action_with_runner(
+    path: &Path,
+    action_id: &str,
+    env: &HashMap<String, String>,
+    runner: &mut impl CommandRunner,
+) -> Result<()> {
+    let source = crate::catalog::read_desktop(path).context("无法读取桌面入口")?;
+    let locales = crate::catalog::locale_candidates(env);
+    let actions = crate::catalog::parse_desktop_actions(&source, &locales);
+    let action = actions
+        .iter()
+        .find(|action| action.id == action_id)
+        .context("桌面入口没有这个动作")?;
+    let words = crate::catalog::exec_words(&action.exec).context("桌面动作的 Exec 格式无效")?;
+    let words = expand_action_exec(words, &action.name, action.icon.as_deref(), path);
+    let Some(program) = words.first() else {
+        bail!("桌面动作的 Exec 为空");
+    };
+    let program = program.to_string_lossy().into_owned();
+    let arguments: Vec<OsString> = words[1..].to_vec();
+    let scope = probe_scope(env, runner)?;
+    match scope {
+        Some(scope) => runner.launch("systemd-run", &scope.arguments(&program, &arguments), env),
+        None => runner.launch(&program, &arguments, env),
+    }
+}
+
+fn expand_action_exec(
+    words: Vec<String>,
+    name: &str,
+    icon: Option<&str>,
+    desktop: &Path,
+) -> Vec<OsString> {
+    let desktop = desktop.to_string_lossy();
+    let mut expanded = Vec::with_capacity(words.len());
+    for word in words {
+        if word == "%i" {
+            if let Some(icon) = icon {
+                expanded.push(OsString::from("--icon"));
+                expanded.push(OsString::from(icon));
+            }
+            continue;
+        }
+        let mut rendered = String::with_capacity(word.len());
+        let mut chars = word.chars();
+        while let Some(character) = chars.next() {
+            if character != '%' {
+                rendered.push(character);
+                continue;
+            }
+            match chars.next() {
+                Some('%') => rendered.push('%'),
+                Some('c') => rendered.push_str(name),
+                Some('k') => rendered.push_str(&desktop),
+                Some('i') => {
+                    if let Some(icon) = icon {
+                        rendered.push_str(icon);
+                    }
+                }
+                Some('f' | 'F' | 'u' | 'U') => {}
+                Some(other) => {
+                    rendered.push('%');
+                    rendered.push(other);
+                }
+                None => rendered.push('%'),
+            }
+        }
+        if !rendered.is_empty() {
+            expanded.push(OsString::from(rendered));
+        }
+    }
+    expanded
+}
+
 /// Launch one application from its desktop entry and pass files as arguments.
 /// Every path must be absolute; the caller has already matched MIME support.
 pub fn launch_desktop_file_with_paths(
@@ -381,6 +467,58 @@ mod tests {
         )]
         .into();
         (root, env)
+    }
+
+    #[test]
+    fn desktop_action_expands_field_codes_and_starts_without_a_shell() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("app.desktop");
+        fs::write(
+            &path,
+            "[Desktop Entry]\nType=Application\nName=App\nExec=app\nActions=newwin;\n[Desktop Action newwin]\nName=New Window\nIcon=window-new\nExec=app --new-window %c %i %k %%\n",
+        )
+        .unwrap();
+        let (_manager, env) = manager_environment();
+        let mut runner = FakeRunner::default();
+        launch_desktop_action_with_runner(&path, "newwin", &env, &mut runner).unwrap();
+        let launch = runner.launches.last().unwrap();
+        assert_eq!(launch.0, "systemd-run");
+        let split = launch
+            .1
+            .iter()
+            .position(|argument| argument == "--")
+            .expect("systemd-run separates its command with --");
+        let command: Vec<String> = launch.1[split + 1..]
+            .iter()
+            .map(|argument| argument.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            command,
+            vec![
+                "app".to_string(),
+                "--new-window".into(),
+                "New Window".into(),
+                "--icon".into(),
+                "window-new".into(),
+                path.to_string_lossy().into_owned(),
+                "%".into(),
+            ]
+        );
+    }
+
+    #[test]
+    fn unknown_desktop_actions_are_rejected() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("app.desktop");
+        fs::write(
+            &path,
+            "[Desktop Entry]\nType=Application\nName=App\nExec=app\n",
+        )
+        .unwrap();
+        let (_manager, env) = manager_environment();
+        let mut runner = FakeRunner::default();
+        assert!(launch_desktop_action_with_runner(&path, "missing", &env, &mut runner).is_err());
+        assert!(runner.launches.is_empty());
     }
 
     #[test]
