@@ -11,15 +11,29 @@ workspace 成员：`clarion-core`、`clarion-motion`、`clarion-timing`、`clari
 `clarion-config`、`clarion-preferences`、`clarion-ipc`、`clarion-visual-tests`、
 `clarion-settings-core`、`clarion-launcher`、`clarion-settings`、`clarion-shell`。
 
-`third_party/` 下是两个上游库的 vendored fork（被 workspace `exclude`，通过根
-`Cargo.toml` 的 `[patch]` 生效）：
+`third_party/` 下是三个上游库的 vendored fork（被 workspace `exclude`，通过根
+`Cargo.toml` 的 `[patch]` 生效）。规模按 2026-11-29 实测（只算 `src/`）：
 
-- `third_party/gpui`：Zed GPUI 0.2.2，Shell 的 UI/窗口工具库。本地补丁记录在
-  `third_party/gpui/CLARION_PATCHES.md`（layer-shell、`set_glass_region`、区域上限等）。
-  改动 GPUI 后必须同步更新该文档。
-- `third_party/smithay`：Smithay（Wayland compositor 库），pin 在 git rev `4cf0b62`，
-  带 clarion 自己的 damage/occlusion 等修复。升级原则是「按上游 diff 逐块搬」，
-  不要整包替换。
+- `third_party/gpui`：crates.io Zed GPUI 0.2.2，Shell 的 UI/窗口工具库，25 个文件
+  +2842/−281。本地补丁记录在 `third_party/gpui/CLARION_PATCHES.md`（layer-shell、
+  `set_glass_region`、区域上限、blade 渲染器等）。改动 GPUI 后必须同步更新该文档。
+- `third_party/smithay`：Smithay（Wayland compositor 库）。vendor 树的上游基线是
+  git `65aa86fa5236e41775c313408102a5d5c2d1e2ca`（2026-11-03，与
+  `docs/wiki/Development:-Upstream-Sync.md` 一致）；相对该基线只有 **8 个文件
+  +325/−23**，就是 `third_party/smithay/clarion-smithay.patch` 记录的那份本地修改
+  （HDR/颜色同帧提交、延迟渲染重试、buffer age、seat 交接暂停）。升级原则是「按上游
+  diff 逐块搬」，不要整包替换；**量 diff 必须拿 `65aa86fa` 做基线**：换 `2923f22`
+  会把 20 个上游文件算进来（22 文件 / +556/−90），换 `4cf0b62` 更离谱（78 文件 /
+  +3827）。
+  注意 `Cargo.toml` 里的 `rev = "2923f2248508307687de4e1d84e4d208b937ad42"`（2026-10-26）落后于
+  vendor 基线，而且
+  `[patch]` 只覆盖 `smithay`、不覆盖 `smithay-drm-extras`——同一上游仓库的两个 crate
+  现在取自不同 rev；推进 vendor 时把那个 `rev` 一起提到 `65aa86fa` 才不会再次错位。
+- `third_party/blade-graphics`：crates.io blade-graphics 0.7.1（GPUI 的 Vulkan/GL/Metal
+  抽象），8 个文件 +205/−11，几乎全是 `src/vulkan/surface.rs` 里对
+  `VK_SUBOPTIMAL_KHR` swapchain 的重试恢复。补丁记录在
+  `third_party/blade-graphics/CLARION_PATCHES.md`；要调换帧数量、present mode 之类的
+  底层行为，改这里，不要绕到 gpui 或 Shell 里。
 
 ## 开发与验证流程
 
@@ -39,7 +53,11 @@ sha256sum ~/.local/lib/clarion-shell/current/bin/clarion-shell
 
 - 不运行 `cargo fmt`（仓库有自己的 `rustfmt.toml`，格式化会让 diff 失控）。
 - 不在未获明确指示时 commit / push。
-- 全量测试基线：`clarion-shell` 223 passed / 1 ignored。
+- **文档与代码一起改**：`third_party/` 的记录（`CLARION_PATCHES.md` / `README.realand.txt` /
+  `clarion-*.patch`）、`Cargo.toml` 的 `[patch]` 与 `rev`、以及上面的 third_party 段由
+  `python3 -m pytest -q scripts/test_vendor_records.py` 交叉核对（fork 的基线版本、上游 rev、
+  patch 涉及的文件是否还在）。改其中任一处先跑它；它失败就说明记录已经落后于代码。
+- 全量测试基线：`clarion-shell` **475 passed / 2 ignored**（2026-11-29 实测；旧的 223 是 Spotlight P1a 之前的数字）。
 - clippy 有既有基线警告（bin 5 条），不要新增；不要为了消警告去改无关代码。
 
 ## Shell 代码地图
@@ -200,6 +218,8 @@ Clavis（`~/.config/quickshell/clavis`，Quickshell/QML）是 Shell 视觉与交
 P1c（剪贴板模式）、P2（持久化/目录/排序）、P3（文件 walker、工具）。
 
 ## 当前分支状态（2026-10-25）
+
+下面这段是 2026-10-25 的快照，只作历史参考（分支与未提交状态都过了时，测试基线以「约定」里的 475 为准）。
 
 - 分支 `dock/folder-pin`，比 `origin/dock/folder-pin` 领先 7 个提交（含合并 main、
   `libc` 钉版、winit beta.3 适配），尚未 push。

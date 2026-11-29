@@ -78,6 +78,11 @@ HDR/color properties staged in the same KMS commit, deferred-render retry,
 buffer-age reset without releasing held slots, and seat-handoff pause/destroy
 ordering. See `third_party/smithay/README.realand.txt`.
 
+Note that only the patched `smithay` crate sits on `65aa86fa`. The unpatched
+`smithay-drm-extras` is still fetched from the git `rev` named in
+`Cargo.toml` (currently `2923f224`), so advancing the vendor means advancing
+that `rev` in the same change.
+
 ## Intentional differences (do not port blindly)
 
 | Area | Clarion | Why |
