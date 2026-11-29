@@ -51,6 +51,7 @@ use tile::Tile;
 use workspace::{WorkspaceAddWindowTarget, WorkspaceId};
 
 pub use self::monitor::MonitorRenderElement;
+pub use self::presentation::{Arrangement, WindowPolicy};
 use self::monitor::{Monitor, WorkspaceSwitch};
 use self::wobble::WobbleAnchor;
 use self::workspace::Workspace;
@@ -81,6 +82,7 @@ mod management;
 pub mod minimized;
 pub mod monitor;
 pub mod opening_window;
+mod presentation;
 pub mod scene_source;
 pub mod scrolling;
 mod stage_drag;
@@ -3545,16 +3547,7 @@ impl<W: LayoutElement> Layout<W> {
         if self.interactive_move.is_some() || self.dnd.is_some() {
             return;
         }
-        let enabled = self.options.overview.stage_manager.on
-            && self.overview_progress.is_none()
-            && !self.is_overview_open()
-            && !self.is_window_spread_visible()
-            && self.dnd.is_none()
-            && self
-                .interactive_move
-                .as_ref()
-                .and_then(|state| state.moving())
-                .is_none();
+        let enabled = self.active_arrangement() == Arrangement::StageManager;
         let swap_hidden = self.stage_swap_hidden.clone();
         let manager_on = self.options.overview.stage_manager.on;
         let mut collect: Vec<(Output, u64, Rectangle<f64, Logical>)> = Vec::new();
@@ -3738,6 +3731,51 @@ impl<W: LayoutElement> Layout<W> {
             .find_map(|(_, window)| (window.id() == id).then_some(window))
     }
 
+    /// The arrangement the active desktop is using right now.
+    ///
+    /// Overview, Expo and window spread temporarily present the ordinary
+    /// tiling arrangement. Interactive moves and drags keep the current
+    /// arrangement so collected windows do not pop back behind the item being
+    /// dragged.
+    pub fn active_arrangement(&self) -> Arrangement {
+        if self.options.overview.stage_manager.on
+            && self.overview_progress.is_none()
+            && !self.is_overview_open()
+            && !self.is_window_spread_visible()
+        {
+            Arrangement::StageManager
+        } else {
+            Arrangement::Tiling
+        }
+    }
+
+    /// The complete arrangement policy for one output, including the
+    /// workspace's tiling algorithm.
+    pub fn window_policy(&self, output: &Output) -> WindowPolicy {
+        let tiling = self
+            .monitor_for_output(output)
+            .map(|monitor| monitor.active_workspace_ref().tiling_mode())
+            .unwrap_or(clarion_ipc::TilingMode::Scrolling);
+        WindowPolicy {
+            arrangement: self.active_arrangement(),
+            tiling,
+        }
+    }
+
+    /// Whether a window hidden by the current arrangement should keep eating
+    /// pointer input at this point. Collected windows are not on screen, so
+    /// the desktop underneath remains interactive.
+    pub fn hidden_window_blocks_input(
+        &self,
+        output: &Output,
+        pos: Point<f64, Logical>,
+    ) -> bool {
+        self.window_policy(output).hidden_rects_consume_input()
+            && self
+                .monitor_for_output(output)
+                .is_some_and(|monitor| monitor.stage_hidden_at(pos))
+    }
+
     /// Windows the Stage Manager rail offers on a monitor's active workspace,
     /// most recently focused first.
     ///
@@ -3747,11 +3785,7 @@ impl<W: LayoutElement> Layout<W> {
         let Some(monitor) = self.monitor_for_output(output) else {
             return Vec::new();
         };
-        if !self.options.overview.stage_manager.on
-            || self.is_overview_open()
-            || self.overview_progress.is_some()
-            || self.is_window_spread_visible()
-        {
+        if self.active_arrangement() != Arrangement::StageManager {
             return Vec::new();
         }
         let workspace = monitor.active_workspace_ref();

@@ -56,6 +56,49 @@ fn rail(layout: &Layout<TestWindow>) -> Vec<usize> {
 }
 
 #[test]
+fn the_window_policy_is_the_single_arrangement_decision() {
+    let mut layout = stage_manager_layout(true, 3);
+    settle(&mut layout, &[1, 2, 3]);
+    let output = layout.outputs().next().unwrap().clone();
+    let policy = layout.window_policy(&output);
+    assert_eq!(policy.arrangement, Arrangement::StageManager);
+    assert!(policy.collects_hidden_windows());
+    assert!(!policy.hidden_rects_consume_input());
+    assert!(policy.desktop_accepts_input());
+    assert_eq!(
+        policy.tiling,
+        layout
+            .active_monitor_ref()
+            .unwrap()
+            .active_workspace_ref()
+            .tiling_mode()
+    );
+
+    // Overview temporarily presents the ordinary tiling arrangement.
+    layout.open_overview();
+    layout.update_render_elements(None);
+    assert_eq!(layout.active_arrangement(), Arrangement::Tiling);
+
+    // Switching the arrangement off returns to tiling for good.
+    layout.toggle_stage_manager();
+    layout.update_render_elements(None);
+    assert_eq!(
+        layout.window_policy(&output).arrangement,
+        Arrangement::Tiling
+    );
+    check_ops_on_layout(
+        &mut layout,
+        vec![Op::SwitchTilingMode(Some(
+            clarion_ipc::TilingMode::Dwindle,
+        ))],
+    );
+    assert_eq!(
+        layout.window_policy(&output).tiling,
+        clarion_ipc::TilingMode::Dwindle
+    );
+}
+
+#[test]
 fn stage_manager_collects_every_other_window() {
     let mut layout = stage_manager_layout(true, 3);
     settle(&mut layout, &[1, 2, 3]);

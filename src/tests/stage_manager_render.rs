@@ -1,7 +1,9 @@
 use clarion_config::{Config, Workspace, WorkspaceName};
+use smithay::reexports::wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_shell_v1::Layer;
+use smithay::reexports::wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1::Anchor;
 use smithay::utils::{Logical, Physical, Point, Size};
 
-use super::client::ClientId;
+use super::client::{ClientId, LayerConfigureProps};
 use super::stage_render::pixels;
 use super::Fixture;
 use crate::layout::LayoutElement as _;
@@ -20,6 +22,27 @@ fn add_window(f: &mut Fixture, client: ClientId, color: [u32; 4]) {
     window.set_size(1100, 700);
     window.ack_last_and_commit();
     f.double_roundtrip(client);
+}
+
+fn add_desktop_layer(f: &mut Fixture) {
+    let client = f.state.clients[0].id;
+    let panel = f
+        .client(client)
+        .create_layer(None, Layer::Background, "test-desktop");
+    let surface = panel.surface.clone();
+    panel.set_configure_props(LayerConfigureProps {
+        anchor: Some(Anchor::Top | Anchor::Bottom | Anchor::Left | Anchor::Right),
+        exclusive_zone: Some(-1),
+        ..Default::default()
+    });
+    panel.commit();
+    f.double_roundtrip(client);
+    let panel = f.client(client).layer(&surface);
+    panel.attach_new_buffer();
+    panel.set_size(1280, 800);
+    panel.ack_last_and_commit();
+    f.double_roundtrip(client);
+    f.clarion_complete_animations();
 }
 
 fn setup_many(scale: f64, windows: usize) -> Fixture {
@@ -194,6 +217,63 @@ fn stage_manager_shows_one_window_at_real_size_and_reveals_the_rail() {
             .stage_manager_ui
             .card_at(&output, card.geometry.loc + card.geometry.size.to_point().downscale(2.)),
         Some(card.core_id)
+    );
+}
+
+#[test]
+fn collected_windows_leave_the_exposed_desktop_interactive() {
+    let mut f = setup(1.);
+    let output = f.clarion_output(1);
+    add_desktop_layer(&mut f);
+    f.clarion().update_render_elements(None);
+
+    let (stage_rect, hidden_rect) = {
+        let layout = &f.clarion().layout;
+        let monitor = layout.monitor_for_output(&output).unwrap();
+        let workspace = monitor.active_workspace_ref();
+        let active = workspace.active_window().unwrap();
+        let stage = workspace.window_render_rect(&active.window).unwrap();
+        let hidden = layout.stage_manager_windows(&output)[0];
+        let hidden = workspace.window_render_rect(&hidden.window).unwrap();
+        (stage, hidden)
+    };
+
+    let size = f.clarion_output(1).current_mode().unwrap().size;
+    let mut point = None;
+    for y in (0..size.h).step_by(8) {
+        for x in (0..size.w).step_by(8) {
+            let candidate = Point::from((f64::from(x), f64::from(y)));
+            if hidden_rect.contains(candidate)
+                && !stage_rect.contains(candidate)
+                && x > 80
+            {
+                point = Some(candidate);
+                break;
+            }
+        }
+        if point.is_some() {
+            break;
+        }
+    }
+    let point = point.expect("an exposed point inside the collected window's old slot");
+
+    {
+        let layout = &f.clarion().layout;
+        let monitor = layout.monitor_for_output(&output).unwrap();
+        assert!(
+            monitor.stage_hidden_at(point),
+            "the test point lies in the collected window's old rectangle"
+        );
+    }
+    let under = f.clarion().contents_under(point);
+    assert_eq!(under.output.as_ref(), Some(&output));
+    assert!(
+        under.window.is_none(),
+        "a collected window must not receive input"
+    );
+    assert!(
+        under.layer.is_some(),
+        "the desktop background layer receives input in the exposed area"
     );
 }
 

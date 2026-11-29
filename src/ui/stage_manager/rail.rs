@@ -87,7 +87,7 @@ impl Default for StageRailTuning {
             collect_ms: 560,
             restore_ms: 560,
             reflow_ms: 280,
-            hide_delay_ms: 5000,
+            hide_delay_ms: 3000,
             hover_ms: 170,
             scroll_ms: 260,
             texture_interval_ms: 100,

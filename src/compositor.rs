@@ -4346,15 +4346,18 @@ impl Clarion {
         // The Stage Manager rail floats above the desktop wallpaper/icons
         // layers, so it must also win their input while it is out.
         let rail_covers = self.stage_manager_ui.covers(output, pos_within_output);
-        // The desktop must not take clicks where a collected window used to be.
-        let stage_blocked = self
-            .layout
-            .monitor_for_output(output)
-            .is_some_and(|monitor| monitor.stage_hidden_at(pos_within_output));
+        // Arrangement policy, not ad-hoc flags: a collected window is not on
+        // screen, so the desktop visible in its old rectangle stays
+        // interactive. Only the rail and arrangements that own all input may
+        // hide the desktop from the pointer.
+        let policy = self.layout.window_policy(output);
+        let desktop_blocked = !policy.desktop_accepts_input()
+            || rail_covers
+            || self
+                .layout
+                .hidden_window_blocks_input(output, pos_within_output);
         let layer_surface_under = |layer, popup| {
-            if (rail_covers || stage_blocked)
-                && matches!(layer, Layer::Background | Layer::Bottom)
-            {
+            if desktop_blocked && matches!(layer, Layer::Background | Layer::Bottom) {
                 return None;
             }
             layers

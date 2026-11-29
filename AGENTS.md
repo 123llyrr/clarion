@@ -156,6 +156,19 @@ sha256sum ~/.local/lib/clarion-shell/current/bin/clarion-shell
   `Panel::Spotlight`），`clarion-shell-msg spotlight` 才强制弹窗；Dock tile 入口仍要包
   `Action::on_output`。不要再直接写 `Action::Panel(Panel::Apps)` 当启动台入口。
 
+## 窗口排布策略
+
+窗口的几何、焦点和 MRU 由 workspace 持有；排布方式由 `src/layout/presentation.rs`
+的 `Arrangement` 策略表达（内置 `Tiling`、`StageManager`），`WindowPolicy` 同时携带
+当前的 `TilingMode`。`Layout::active_arrangement()` 决定当前策略（overview/Expo/spread 期间临时回到
+`Tiling`；交互移动和拖拽保持当前策略，避免被收集窗口在被拖项目后面重新出现），
+`Layout::window_policy(output)` 组合出完整策略。
+
+策略回答三个问题：哪些窗口被收集隐藏、被隐藏窗口的旧矩形是否继续吃指针输入、桌面层是否
+接受输入。台前调度和 tiling 下被隐藏的窗口不在屏幕上，所以它们原来的矩形**不能**拦截
+桌面输入；输入命中（`contents_under`）只问策略，不再加台前调度专用分支。新增排布方式时
+扩展 `Arrangement` 和这些策略方法，不要散落 `options.overview.stage_manager.on` 判断。
+
 ## 依赖注意事项
 
 - `Cargo.lock` 把 `libc` 钉在 `0.2.189`：`libc >= 0.2.190` 移除了 Linux 的
