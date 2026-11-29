@@ -2781,6 +2781,16 @@ impl NativeRenderer {
     ///
     /// This is the capture-facing counterpart of `ImportDma::dmabuf_formats`,
     /// which only lists sampleable formats.
+    /// Release scratch textures the compositor no longer redraws (see
+    /// `VulkanRenderer::trim_scratch_pool`).
+    pub(crate) fn trim_scratch_pool(&self, keep_bytes: u64) -> u64 {
+        self.renderer.trim_scratch_pool(keep_bytes)
+    }
+
+    pub(crate) fn scratch_bytes(&self) -> u64 {
+        self.renderer.scratch_bytes()
+    }
+
     pub(crate) fn dmabuf_render_formats(&self) -> Vec<(Fourcc, Vec<Modifier>)> {
         let mut formats: Vec<(Fourcc, Vec<Modifier>)> = Vec::new();
         for format in self.target_formats.iter() {

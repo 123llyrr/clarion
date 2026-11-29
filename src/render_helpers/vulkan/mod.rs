@@ -94,6 +94,11 @@ struct TextureGpu {
     sampled_view: vk::ImageView,
     memory: vk::DeviceMemory,
     allocation_size: vk::DeviceSize,
+    // Reported by `CLARION_VRAM_REPORT` so an allocation can be attributed to the
+    // surface that asked for it; 0 bytes per pixel means "not classified".
+    width: u32,
+    height: u32,
+    bytes_per_pixel: u8,
     extra_memories: Vec<vk::DeviceMemory>,
     yuv_pipeline: Option<Arc<pipeline::YuvPipeline>>,
     current_layout: ImageLayoutState,
@@ -456,6 +461,19 @@ impl VulkanRenderer {
         }
     }
 
+    /// Shrink the idle scratch pool. The pool deliberately keeps a working set
+    /// while frames are flowing (see `color_scratch_budget`); a compositor that has
+    /// been quiet does not need it resident.
+    pub(crate) fn trim_scratch_pool(&self, keep_bytes: u64) -> u64 {
+        let mut pool = self.scratch_textures.lock().unwrap();
+        pool.trim_to(keep_bytes)
+    }
+
+    /// Idle scratch bytes held for reuse, reported by `CLARION_VRAM_REPORT`.
+    pub(crate) fn scratch_bytes(&self) -> u64 {
+        self.scratch_textures.lock().unwrap().bytes()
+    }
+
     fn prune_caches(&mut self) {
         self.texture_cache
             .borrow_mut()
@@ -726,6 +744,80 @@ impl VulkanRenderer {
     }
 }
 
+/// Textures the compositor itself holds, listed only for `CLARION_VRAM_REPORT=1`.
+///
+/// `nvidia-smi` reports one figure per process, which cannot separate a leak from
+/// the full-output buffers a dual-4K desktop legitimately owns. Registration is
+/// skipped unless the report is enabled once at startup, so a normal run pays
+/// nothing for the list.
+static LIVE_TEXTURES: std::sync::Mutex<Vec<std::sync::Weak<TextureGpu>>> =
+    std::sync::Mutex::new(Vec::new());
+
+fn vram_report_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("CLARION_VRAM_REPORT").is_some())
+}
+
+fn register_texture(inner: &Arc<TextureGpu>) {
+    if !vram_report_enabled() {
+        return;
+    }
+    if let Ok(mut live) = LIVE_TEXTURES.lock() {
+        live.push(Arc::downgrade(inner));
+    }
+}
+
+fn bytes_per_pixel(format: vk::Format) -> u8 {
+    match format {
+        vk::Format::R16G16B16A16_SFLOAT => 8,
+        vk::Format::B8G8R8A8_UNORM
+        | vk::Format::B8G8R8A8_SRGB
+        | vk::Format::R8G8B8A8_UNORM
+        | vk::Format::R8G8B8A8_SRGB
+        | vk::Format::A2B10G10R10_UNORM_PACK32
+        | vk::Format::A2R10G10B10_UNORM_PACK32 => 4,
+        _ => 0,
+    }
+}
+
+/// Live texture count, device-memory bytes, the bytes the compositor allocated
+/// itself, and the largest allocations with the extent each was created for.
+/// Imports alias memory their client allocated, so the total can exceed what
+/// `nvidia-smi` attributes to this process; the own figure never can.
+pub(crate) fn live_texture_report() -> (usize, u64, u64, Vec<(u32, u32, u8, u64)>) {
+    const LARGEST: usize = 8;
+    let Ok(mut live) = LIVE_TEXTURES.lock() else {
+        return (0, 0, 0, Vec::new());
+    };
+    live.retain(|texture| texture.strong_count() > 0);
+    let mut entries: Vec<(bool, u32, u32, u8, u64)> = live
+        .iter()
+        .filter_map(|texture| texture.upgrade())
+        .map(|texture| {
+            (
+                texture.external,
+                texture.width,
+                texture.height,
+                texture.bytes_per_pixel,
+                texture.allocation_size,
+            )
+        })
+        .collect();
+    let bytes = entries.iter().map(|entry| entry.4).sum();
+    let own = entries
+        .iter()
+        .filter(|entry| !entry.0)
+        .map(|entry| entry.4)
+        .sum();
+    entries.sort_unstable_by(|a, b| b.4.cmp(&a.4));
+    entries.truncate(LARGEST);
+    let largest = entries
+        .into_iter()
+        .map(|(_, width, height, bpp, size)| (width, height, bpp, size))
+        .collect();
+    (live.len(), bytes, own, largest)
+}
+
 /// Own partially initialized image objects so every error path releases them.
 impl TextureGpu {
     fn create_views(
@@ -765,6 +857,9 @@ impl TextureGpu {
             sampled_view: vk::ImageView::null(),
             memory: vk::DeviceMemory::null(),
             allocation_size: 0,
+            width: 0,
+            height: 0,
+            bytes_per_pixel: 0,
             extra_memories: Vec::new(),
             yuv_pipeline: None,
             current_layout: ImageLayoutState::new(vk::ImageLayout::UNDEFINED),
@@ -787,6 +882,9 @@ fn allocate_texture(
     has_alpha: bool,
 ) -> Result<VulkanTexture, vk::Result> {
     let mut gpu = TextureGpu::empty(ctx.clone());
+    gpu.width = width;
+    gpu.height = height;
+    gpu.bytes_per_pixel = bytes_per_pixel(format);
     let device = &ctx.device;
     let info = vk::ImageCreateInfo::default()
         .image_type(vk::ImageType::TYPE_2D)
@@ -834,13 +932,15 @@ fn allocate_texture(
     }
     gpu.current_layout.set(layout);
     gpu.usage = usage;
+    let inner = Arc::new(gpu);
+    register_texture(&inner);
     Ok(VulkanTexture {
         width,
         height,
         format: format.as_raw() as u32,
         has_alpha,
         y_inverted: false,
-        inner: Arc::new(gpu),
+        inner,
         client_buffer: None,
         color: Default::default(),
     })

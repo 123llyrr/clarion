@@ -68,6 +68,30 @@ impl ScratchPool {
         self.entries.len()
     }
 
+    /// Bytes this pool currently keeps idle for reuse.
+    pub(super) fn bytes(&self) -> u64 {
+        self.entries
+            .iter()
+            .map(|entry| scratch_bytes(&entry.texture))
+            .sum()
+    }
+
+    /// Drop the oldest entries until at most `keep_bytes` stay pooled. A surface
+    /// that is no longer redrawn does not need its full-size scratch working set
+    /// resident, and the oldest entry is the least likely to be reused next.
+    pub(super) fn trim_to(&mut self, keep_bytes: u64) -> u64 {
+        let before = self.bytes();
+        let mut bytes = before;
+        while bytes > keep_bytes {
+            let Some(entry) = self.entries.first() else {
+                break;
+            };
+            bytes -= scratch_bytes(&entry.texture);
+            self.entries.remove(0);
+        }
+        before - bytes
+    }
+
     #[cfg(test)]
     fn is_empty(&self) -> bool {
         self.entries.is_empty()
