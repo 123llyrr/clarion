@@ -327,6 +327,11 @@ impl super::Context {
             crate::DisplaySync::Tear => (2, [vk::PresentModeKHR::IMMEDIATE].as_slice()),
         };
         let effective_frame_count = requested_frame_count.max(capabilities.min_image_count);
+        // `VkSwapchainCreateInfoKHR` has no maximum image count: the driver picks
+        // any number at or above `min_image_count` (and below
+        // `VkSurfaceCapabilitiesKHR::max_image_count`). Every extra image is a
+        // full-window allocation per window, so report what it actually chose.
+        let trace = std::env::var_os("BLADE_SWAPCHAIN_TRACE").is_some();
 
         let present_modes = unsafe {
             khr_surface
@@ -505,6 +510,17 @@ impl super::Context {
         }
 
         let images = unsafe { surface.device.get_swapchain_images(raw_swapchain).unwrap() };
+        if trace {
+            eprintln!(
+                "blade: swapchain {}x{} min={} max_allowed={} actual={} present={:?}",
+                config.size.width,
+                config.size.height,
+                effective_frame_count,
+                capabilities.max_image_count,
+                images.len(),
+                present_mode,
+            );
+        }
         let subresource_range = vk::ImageSubresourceRange {
             aspect_mask: vk::ImageAspectFlags::COLOR,
             base_mip_level: 0,

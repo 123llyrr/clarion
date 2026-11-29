@@ -4,10 +4,10 @@ Base: the published `blade-graphics` **0.7.1** crate from crates.io (MIT).
 The workspace `[patch.crates-io]` selects this directory. Retain the upstream
 license, sources and normalized manifest.
 
-The vendored tree is upstream plus the two patch files below; everything else
-is byte-identical to the crate. The upstream `etc/` screenshots and animations
-(`*.png`, `*.gif`) are omitted because nothing in the build or documentation
-uses them.
+The vendored tree is upstream plus the two patch files below and the swapchain
+image probe described at the end; everything else is byte-identical to the
+crate. The upstream `etc/` screenshots and animations (`*.png`, `*.gif`) are
+omitted because nothing in the build or documentation uses them.
 
 ## Patches
 
@@ -44,6 +44,21 @@ destroyed the surface (for example after killing the Wayland connection) the
 driver can fault while destroying the old swapchain's image views, so the
 surface is marked `lost`, later configurations are ignored, and the renderer
 stops drawing that window instead of touching the stale swapchain.
+
+## Swapchain image probe (in-tree, no patch file)
+
+`src/vulkan/surface.rs` reports the image count the driver allocated once per
+swapchain when `BLADE_SWAPCHAIN_TRACE=1` is set:
+
+```
+blade: swapchain 3840x2160 min=3 max_allowed=8 actual=4 present=Mailbox
+```
+
+`VkSwapchainCreateInfoKHR` has no maximum-image-count field — the cap is
+`VkSurfaceCapabilitiesKHR::max_image_count` — so a client cannot ask for fewer
+images than the driver chose above `min_image_count`; the probe exists to
+measure that number rather than assume it. Nothing changes when the variable
+is unset.
 
 ## Replaying
 
