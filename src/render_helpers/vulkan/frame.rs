@@ -19,13 +19,15 @@ use crate::render_helpers::particles::ParticleVertex;
 
 const MAX_IDLE_SCRATCH_IMAGES: usize = 64;
 const BASE_IDLE_SCRATCH_BYTES: u64 = 256 * 1024 * 1024;
-const MAX_IDLE_SCRATCH_BYTES: u64 = 512 * 1024 * 1024;
+// Scaling this ceiling with the heap made an 8 GB card reserve 512 MiB of idle
+// scratch (measured 500.9 MiB held with no idle frame in sight) while
+// applications were already short of memory. Two window-sized conversions fit in
+// 256 MiB, the rest is discarded as the pool recycles; six 4K HDR windows trade
+// that reuse away deliberately.
+const MAX_IDLE_SCRATCH_BYTES: u64 = BASE_IDLE_SCRATCH_BYTES;
 
-fn color_scratch_budget(local_heap_bytes: u64) -> u64 {
-    // Six 4K FP16 window conversions exceed 256 MiB even without decorations.
-    // Retain their working set on larger devices instead of allocating and
-    // backing new images on every submission. Do not reserve memory up front.
-    (local_heap_bytes / 8).clamp(BASE_IDLE_SCRATCH_BYTES, MAX_IDLE_SCRATCH_BYTES)
+fn color_scratch_budget(_local_heap_bytes: u64) -> u64 {
+    (BASE_IDLE_SCRATCH_BYTES).clamp(BASE_IDLE_SCRATCH_BYTES, MAX_IDLE_SCRATCH_BYTES)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,6 +100,79 @@ impl ScratchPool {
     }
 }
 
+/// Counts per-frame colour conversions so an SDR session can be shown to convert
+/// (or bypass) every element. Only prints when `CLARION_COLOR_TRACE` is set.
+pub(super) mod color_trace {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static BYPASSED: AtomicU64 = AtomicU64::new(0);
+    static CONVERTED: AtomicU64 = AtomicU64::new(0);
+    static ALPHA: AtomicU64 = AtomicU64::new(0);
+    static HDR: AtomicU64 = AtomicU64::new(0);
+    static BYTES: AtomicU64 = AtomicU64::new(0);
+    static LAST: AtomicU64 = AtomicU64::new(0);
+
+    fn enabled() -> bool {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ENABLED.get_or_init(|| std::env::var_os("CLARION_COLOR_TRACE").is_some())
+    }
+
+    /// Prints each distinct source description once, so a conversion that keeps
+    /// happening can be explained from the field that blocks the identity path.
+    pub(super) fn sample(key: String) {
+        if !enabled() {
+            return;
+        }
+        static SEEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+            std::sync::OnceLock::new();
+        let seen = SEEN.get_or_init(Default::default);
+        let mut seen = seen.lock().unwrap();
+        if seen.len() >= 24 || !seen.insert(key.clone()) {
+            return;
+        }
+        tracing::debug!("colour source: {key}");
+    }
+
+    pub(super) fn note(bypassed: bool, has_alpha: bool, hdr: bool, bytes: u64) {
+        let _ = Ordering::Relaxed;
+        if bypassed {
+            BYPASSED.fetch_add(1, Ordering::Relaxed);
+        } else {
+            CONVERTED.fetch_add(1, Ordering::Relaxed);
+            if has_alpha {
+                ALPHA.fetch_add(1, Ordering::Relaxed);
+            }
+            if hdr {
+                HDR.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        BYTES.fetch_add(bytes, Ordering::Relaxed);
+        if !enabled() {
+            return;
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let last = LAST.load(Ordering::Relaxed);
+        if now.saturating_sub(last) < 5000
+            || LAST
+                .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_err()
+        {
+            return;
+        }
+        tracing::debug!(
+            "colour: bypassed {} converted {} (alpha {}, hdr {}), {:.1} MiB converted",
+            BYPASSED.swap(0, Ordering::Relaxed),
+            CONVERTED.swap(0, Ordering::Relaxed),
+            ALPHA.swap(0, Ordering::Relaxed),
+            HDR.swap(0, Ordering::Relaxed),
+            BYTES.swap(0, Ordering::Relaxed) as f64 / (1024.0 * 1024.0),
+        );
+    }
+}
+
 /// Only full-overwrite color intermediates from one ordered graphics queue.
 /// Unlike capture/blur history, these may be written again by a later queued
 /// submission before the earlier completion owner is retired on the CPU.
@@ -109,6 +184,17 @@ pub(super) struct ColorScratchPool {
 }
 
 impl ColorScratchPool {
+    /// Bytes held by the colour-conversion pool, reported by `CLARION_VRAM_REPORT`.
+    pub(super) fn bytes(&self) -> u64 {
+        self.textures.lock().unwrap().bytes()
+    }
+
+    /// Release idle colour-conversion targets. They are sized to the element they
+    /// convert, so an idle pool keeps entire windows of FP16 resident.
+    pub(super) fn trim_to(&self, keep_bytes: u64) -> u64 {
+        self.textures.lock().unwrap().trim_to(keep_bytes)
+    }
+
     pub(super) fn new(
         context: &Arc<VulkanContext>,
         textures: Arc<std::sync::Mutex<ScratchPool>>,
@@ -377,16 +463,40 @@ impl<'frame> VulkanFrame<'frame> {
                 | crate::color::RenderingIntent::AbsoluteNoAdaptation
         ) && self.color_scene.reference_luminance
             != self.color_output_reference;
+        let source_format = vk::Format::from_raw(source.format as i32);
         let encoding_matches = !absolute_needs_normalization
             && (super::color::encoding_matches(source.color, self.color_scene)
                 || super::color::opaque_sdr_scene_identity(
                     source.color,
                     self.color_scene,
-                    vk::Format::from_raw(source.format as i32),
+                    source_format,
                     source.has_alpha,
                 ));
         #[cfg(test)]
         let encoding_matches = encoding_matches && !self.force_scene_color_transform_for_test;
+        if !encoding_matches {
+            color_trace::sample(format!(
+                "fmt={:?} intent={:?} alpha={} primaries={:?} transfer={:?} min={} scale={} ref={} max={} scene_ref={} scene_max={} scene_min={}",
+                source_format,
+                source.color.intent,
+                source.has_alpha,
+                source.color.description.primaries,
+                source.color.description.transfer,
+                source.color.description.min_luminance,
+                source.color.description.linear_scale,
+                source.color.description.reference_luminance,
+                source.color.description.max_luminance,
+                self.color_scene.reference_luminance,
+                self.color_scene.max_luminance,
+                self.color_scene.min_luminance,
+            ));
+        }
+        color_trace::note(
+            encoding_matches,
+            source.has_alpha,
+            source.color.description.transfer != crate::color::TransferFunction::Srgb,
+            scratch_bytes(source),
+        );
         if encoding_matches {
             return Ok(source.clone());
         }
@@ -3263,9 +3373,9 @@ mod tests {
             (0, 256 * mib),
             (1024 * mib, 256 * mib),
             (2048 * mib, 256 * mib),
-            (3072 * mib, 384 * mib),
-            (4096 * mib, 512 * mib),
-            (u64::MAX, 512 * mib),
+            (3072 * mib, 256 * mib),
+            (4096 * mib, 256 * mib),
+            (u64::MAX, 256 * mib),
         ] {
             assert_eq!(color_scratch_budget(heap), expected);
         }

@@ -2791,6 +2791,14 @@ impl NativeRenderer {
         self.renderer.scratch_bytes()
     }
 
+    pub(crate) fn trim_color_scratch_pool(&self, keep_bytes: u64) -> u64 {
+        self.color_scratch_pool.trim_to(keep_bytes)
+    }
+
+    pub(crate) fn color_scratch_bytes(&self) -> u64 {
+        self.color_scratch_pool.bytes()
+    }
+
     pub(crate) fn dmabuf_render_formats(&self) -> Vec<(Fourcc, Vec<Modifier>)> {
         let mut formats: Vec<(Fourcc, Vec<Modifier>)> = Vec::new();
         for format in self.target_formats.iter() {

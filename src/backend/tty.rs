@@ -1148,6 +1148,23 @@ impl Tty {
             return;
         }
         self.texture_cleanup_countdown = Self::TEXTURE_CLEANUP_FRAMES;
+        // A live desktop submits frames continuously, so the idle-only trim below
+        // never runs: gate the pool on a byte budget instead, or it keeps whole
+        // window-sized colour-conversion targets resident forever.
+        const SCRATCH_BUDGET_BYTES: u64 = 256 * 1024 * 1024;
+        if let Some(native) = self.native_renderer.as_mut() {
+            let held = native.scratch_bytes();
+            if held > SCRATCH_BUDGET_BYTES {
+                let freed = native.trim_scratch_pool(SCRATCH_BUDGET_BYTES);
+                if freed > 0 {
+                    debug!(
+                        "scratch over budget ({:.1} MiB held): released {:.1} MiB",
+                        held as f64 / (1024.0 * 1024.0),
+                        freed as f64 / (1024.0 * 1024.0)
+                    );
+                }
+            }
+        }
         if std::env::var_os("CLARION_VRAM_REPORT").is_some() {
             let (count, bytes, own, largest) = crate::render_helpers::vulkan::live_texture_report();
             let largest = largest
@@ -1161,16 +1178,23 @@ impl Tty {
                 .native_renderer
                 .as_ref()
                 .map_or(0, |native| native.scratch_bytes());
+            let color_scratch = self
+                .native_renderer
+                .as_ref()
+                .map_or(0, |native| native.color_scratch_bytes());
             debug!(
-                "vram: {count} live textures, {:.1} MiB (own {:.1}, scratch {:.1}), largest=[{largest}] MiB",
+                "vram: {count} live textures, {:.1} MiB (own {:.1}, scratch {:.1}, colour {:.1}), largest=[{largest}] MiB",
                 bytes as f64 / (1024.0 * 1024.0),
                 own as f64 / (1024.0 * 1024.0),
-                scratch as f64 / (1024.0 * 1024.0)
+                scratch as f64 / (1024.0 * 1024.0),
+                color_scratch as f64 / (1024.0 * 1024.0)
             );
         }
         // The scratch pool keeps a full working set while frames flow; once the
         // session stops redrawing, that set is dead weight.
         const IDLE_SCRATCH_KEEP_BYTES: u64 = 64 * 1024 * 1024;
+        // Below one window-sized conversion target, so nothing large survives idle.
+        const IDLE_COLOR_SCRATCH_KEEP_BYTES: u64 = 16 * 1024 * 1024;
         const IDLE_SCRATCH_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
         if !self.scratch_trimmed
             && self
@@ -1183,6 +1207,16 @@ impl Tty {
                     debug!(
                         "idle: released {:.1} MiB of scratch textures",
                         freed as f64 / (1024.0 * 1024.0)
+                    );
+                }
+                // Colour-conversion targets are sized to the element they convert
+                // (a whole window plus shadow margins in FP16), so they are the
+                // largest thing an idle session keeps resident.
+                let freed_color = native.trim_color_scratch_pool(IDLE_COLOR_SCRATCH_KEEP_BYTES);
+                if freed_color > 0 {
+                    debug!(
+                        "idle: released {:.1} MiB of colour conversion targets",
+                        freed_color as f64 / (1024.0 * 1024.0)
                     );
                 }
             }
