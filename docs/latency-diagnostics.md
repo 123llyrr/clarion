@@ -158,6 +158,83 @@ CLARION_VULKAN_TEST_NODE=/dev/dri/renderD128 cargo test --locked -p clarion --li
 CLARION_VULKAN_TEST_NODE=/dev/dri/renderD128 cargo test --locked -p clarion --lib native_output_prewarm_builds_standard_formats_before_first_draw -- --ignored --nocapture --test-threads=1
 ```
 
+## 空闲显存池：为什么 8 GB 机器会掉得很快（2026-11-29）
+
+现象：多开几个应用后显存下降很快，且关掉应用也只回来一部分。用 `CLARION_VRAM_REPORT=1`
+（每 120 帧打印 `vram: <N> live textures, <MiB> (own, scratch, colour), largest=[wxhxbpp=MiB ...]`）
+量到的分解：
+
+```
+before: 65 live textures, 1434 MiB (own 933, scratch 505)
+largest = [3200x2000x8=50.0 ×4   3886x3000x8=91.1   3806x2920x8=85.5
+           3886x3000x4=45.6      3846x2962x4=45.2]
+```
+
+- FP16 那几张是**颜色转换中间目标**：`frame.rs::convert_color` 为每个色彩空间与场景不同的
+  元素分配一张**源尺寸**的 `R16G16B16A16_SFLOAT` scratch，窗口多大它就多大（含阴影边距
+  后正是 3886x3000×8 = 91 MiB）。
+- 它们和普通 scratch 共用同一个 `Arc<Mutex<ScratchPool>>`（`ColorScratchPool::new` 传入
+  `renderer.scratch_textures.clone()`），所以日志里 `scratch` 与 `colour` 恒等。
+- 池上限原本是 `(显存总量 / 8).clamp(256 MiB, 512 MiB)`：8 GB 卡 → 钳到 **512 MiB**，
+  实测长期停在 500.9 MiB。注释里写明依据是「六张 4K FP16 窗口转换需要超过 256 MiB」。
+
+而且原有的一次性回收挂在「`last_submitted_at` 超过 5 秒」上——桌面活着时 shell 每 60 ms
+就提交一次，这个条件**永不成立**，所以一行回收都没跑过。
+
+## 改动（三处）
+
+1. `render_helpers/vulkan/frame.rs`：池上限恒定 **256 MiB**（`MAX_IDLE_SCRATCH_BYTES =
+   BASE_IDLE_SCRATCH_BYTES`），不再随显存容量放大到 512 MiB；
+2. `backend/tty.rs`：每 `TEXTURE_CLEANUP_FRAMES` 帧检查一次，超过 256 MiB 就 `trim_to`，
+   **不依赖空闲**（走的是池子本来就有的淘汰路径，没有引入新的生命周期语义）；
+3. `backend/tty.rs`：`vram:` 日志增加 `colour` 字段（与 `scratch` 同源，便于验证）。
+
+## 实测（单屏 3200x2000@120，重启后 30 秒）
+
+| 指标 | 改动前 | 改动后 |
+| --- | --- | --- |
+| `scratch` | 500.9 MiB | **235.9 MiB**（≤ 256 预算） |
+| 纹理总量 | 1068.8 MiB | **770.4 MiB** |
+| `nvidia-smi` 中 `clarion` | 897–943 MiB | **521 MiB（−380 MiB）** |
+| `Render wall` p50 | 0.316–0.363 ms | **0.363 ms**（冷启动瞬间 0.844，预热后回落） |
+| `Late fixed-refresh` | 14.5% | **14.5%** |
+
+代价：把「六张 4K HDR 窗口转换」的常驻工作集从 512 MiB 收到 256 MiB，那种负载下会改为按需
+重新分配。若要同时照顾 4K HDR 多窗口，应把上限改为按输出尺寸缩放
+（`max(256 MiB, 3 × 单屏 FP16 转换尺寸)`），而不是固定值。
+
+## 每块窗口一张 FP16 转换目标：这不是浪费（2026-11-29 实测结论）
+
+显存里最显眼的一类分配是「元素尺寸的颜色转换目标」（全屏 3200x2000x8 = 50 MiB，窗口加阴影边距
+可达 3886x3000x8 = 91 MiB）。用 `CLARION_COLOR_TRACE=1` 打出的统计与一次性采样解释了它：
+
+```
+colour: bypassed 42514 converted 1587 (alpha 1587, hdr 0)
+colour source: fmt=B8G8R8A8_UNORM intent=Perceptual alpha=true primaries=Srgb
+               transfer=Srgb min=0.2 scale=79.8 ref=80 max=80
+               场景: ref=80 max=80 min=0
+```
+
+- 挡住「免转换」的不是 alpha，也不是格式：是 **0.2 nit 的黑位**（面板黑按参考白归一，
+  `0.5 * 80 / 203 ≈ 0.197`）加上 `intent=Perceptual`。
+- 这次转换在做**黑位补偿**：内容 0 nit 黑 → 面板黑。它是否可见取决于输出位深：
+  `0.2 / 80 = 0.25 %`，在 8 位下约 0.6 个码值（不可见），在 10 位下约 2.5 个码值（可见）。
+- 本机默认扫描输出是 **10 位**（`gles_swapchain_candidates` 优先
+  `SUPPORTED_COLOR_FORMATS_10BIT = [Abgr2101010, Argb2101010, Argb8888, Abgr8888]`），
+  所以这些转换是真实工作，不是浪费。
+
+因此以下三种「优化」都被验证并回退，不要再试：
+
+1. 放行 alpha 源的恒等旁路——需要一个在这台机器上永远不成立的 `perceptual_sdr_scene_identity`；
+2. 量化容差旁路——只在 8 位输出下成立，且会在 8 位下**悄悄丢掉黑位补偿**；
+3. 把转换目标从 FP16 降到 8 位——同上，等于取消补偿，而不是省内存。
+
+真正能省的做法只有一条：把这次变换**折进绘制着色器**，在采样时完成，从而不再需要中间目标。
+那是渲染器改造（类似 `clipped_surface.frag` 的做法），不是开关或预算调整。
+
+已经落地的相关收益是池上限（见上一节），以及 `CLARION_COLOR_TRACE` / `CLARION_FRAME_WORK`
+这两套观测：`bypassed` 比 `converted` 高一个数量级，说明大多数元素本来就直采。
+
 ## 内存占用与泄漏排查
 
 ```sh

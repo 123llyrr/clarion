@@ -362,6 +362,40 @@ mod tests {
     }
 
     #[test]
+    fn a_sub_nit_black_lift_is_invisible_at_eight_bits() {
+        // Untagged SDR content is described with the panel's black normalised to the
+        // 80 nit reference (0.5 * 80 / 203 = 0.197), while the scene has no lift. Every
+        // such surface currently pays a full-window colour conversion for a difference
+        // that must not survive 8-bit quantisation; this proves it does not.
+        let lifted = SurfaceColor {
+            description: ColorDescription {
+                min_luminance: 0.5 * 80. / 203.,
+                linear_scale: 80. - 0.5 * 80. / 203.,
+                ..ColorDescription::srgb()
+            },
+            intent: RenderingIntent::Perceptual,
+        };
+        let plain = SurfaceColor {
+            description: ColorDescription::srgb(),
+            intent: RenderingIntent::Perceptual,
+        };
+        let target = ColorDescription::srgb();
+        for code in 0u16..=255 {
+            let value = code as f32 / 255.;
+            let a = convert_color([value; 3], lifted, target);
+            let b = convert_color([value; 3], plain, target);
+            for (converted, expected) in a.iter().zip(b.iter()) {
+                let quantise = |v: f32| (v.clamp(0., 1.) * 255.).round() as i32;
+                assert_eq!(
+                    quantise(*converted),
+                    quantise(*expected),
+                    "code {code} moved at 8 bits: {converted} vs {expected}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn perceptual_mapping_compensates_source_black_and_preserves_white() {
         let source = SurfaceColor {
             description: ColorDescription {
