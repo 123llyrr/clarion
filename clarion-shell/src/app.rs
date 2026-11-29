@@ -520,10 +520,6 @@ pub struct Host {
     /// The platform window kept alive while a closing popup rides its fade
     /// out; superseded fades are cut short.
     exiting: Option<WindowHandle<ShellView>>,
-    /// Full-output Dock preview surfaces created during prefetch, keyed by
-    /// output name. They wait hidden with empty input/frost regions, are
-    /// consumed by the next hover popup, and are destroyed when it closes.
-    warm_dock_previews: HashMap<String, WindowHandle<ShellView>>,
     exit_generation: u64,
     toast: Option<WindowHandle<ShellView>>,
     toast_id: Option<u32>,
@@ -644,7 +640,6 @@ pub fn run(options: Options) -> anyhow::Result<()> {
                 auth_return: None,
                 dispatch_output: None,
                 exiting: None,
-                warm_dock_previews: HashMap::new(),
                 exit_generation: 0,
                 toast: None,
                 toast_id: None,
@@ -886,8 +881,7 @@ impl Host {
             .unwrap_or_default()
     }
 
-    /// Refresh the hovered app's frames before its preview opens. The first
-    /// call also warms the preview surface for this output.
+    /// Refresh the hovered app's frames before its preview opens.
     fn prefetch_dock_thumbnails(&mut self, id: String, cx: &mut Context<Self>) {
         if self.panel.is_some() {
             return;
@@ -895,10 +889,6 @@ impl Host {
         let ids = self.dock_thumbnail_ids(&id);
         if ids.is_empty() {
             return;
-        }
-        #[cfg(not(test))]
-        if let Some(output) = self.dispatch_output.clone() {
-            self.ensure_warm_dock_preview(&output, cx);
         }
         // Force one refresh even when the app's cards were already warmed; the
         // popup opens a few hundred milliseconds later and should not show a
@@ -2669,53 +2659,6 @@ impl Host {
         self.save(cx);
         self.close(cx);
     }
-    /// Create a hidden full-output Dock preview surface before the hover
-    /// popup needs it. It paints nothing and has an empty input region, so the
-    /// eventual popup does not create a layer surface at the same moment the
-    /// pointer stops.
-    #[cfg(not(test))]
-    fn ensure_warm_dock_preview(&mut self, output: &str, cx: &mut Context<Self>) {
-        if self.warm_dock_previews.contains_key(output) {
-            return;
-        }
-        let Some(view) = self.outputs.get(output) else {
-            return;
-        };
-        let display = Some(view.display);
-        let bounds = Bounds::new(
-            point(px(0.), px(0.)),
-            size(px(view.width), px(view.height)),
-        );
-        let options = window_options(
-            "clarion-panel",
-            display,
-            bounds,
-            self.preview,
-            LayerShellAnchor::ALL,
-            -1,
-            LayerShellKeyboardInteractivity::None,
-            LayerShellMargins::default(),
-            LayerShellLayer::Overlay,
-        );
-        let host = cx.entity();
-        let state = Arc::new(self.snapshot());
-        let output_name = output.to_owned();
-        let initial_state = state.clone();
-        if let Ok(window) = cx.open_window(options, move |window, cx| {
-            let view = cx.new(|cx| ShellView::new(host, Surface::Panel, output_name, state, cx));
-            view.update(cx, |view, cx| {
-                view.state = initial_state;
-                view.warm_hidden = true;
-                window.set_glass_region(Some(&[]));
-                window.set_input_region(Some(&[]));
-                cx.notify();
-            });
-            view
-        }) {
-            self.warm_dock_previews.insert(output.to_owned(), window);
-        }
-    }
-
     fn open(&mut self, panel: Panel, cx: &mut Context<Self>) {
         self.discard(cx);
         if let Panel::Tray(id) = &panel {
@@ -2761,19 +2704,6 @@ impl Host {
             .unwrap_or_else(|| self.active_output());
         self.panel_output = Some(output.clone());
         self.sync_dock_thumbnails(cx);
-        if hover_popup && !cfg!(test) {
-            if let Some(window) = self.warm_dock_previews.remove(&output) {
-                let state = Arc::new(self.snapshot());
-                let updated = window.update(cx, |view, _window, cx| {
-                    view.show_warm_preview(state);
-                    cx.notify();
-                });
-                if updated.is_ok() {
-                    self.popup = Some(window);
-                    return;
-                }
-            }
-        }
         let view = self.outputs.get(&output);
         let display = view.map(|v| v.display);
         let (w, h) = view.map(|v| (v.width, v.height)).unwrap_or((1200., 800.));

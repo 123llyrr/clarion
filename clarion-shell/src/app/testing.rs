@@ -83,7 +83,6 @@ pub(crate) fn test_host(
         dock_recents: Arc::new(Vec::new()),
         dispatch_output: None,
         exiting: None,
-        warm_dock_previews: HashMap::new(),
         exit_generation: 0,
         toast: None,
         toast_id: None,

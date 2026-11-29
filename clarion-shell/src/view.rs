@@ -298,12 +298,6 @@ pub struct ShellView {
     /// surface over the launcher; the launcher itself stays open underneath.
     launcher_menu: Option<LauncherMenu>,
     cached_snapshot: std::sync::Weak<ViewState>,
-    /// A prewarmed Dock preview surface that paints nothing and advertises an
-    /// empty input/frost region until its hover popup consumes it.
-    pub(crate) warm_hidden: bool,
-    /// One blank frame is committed after hiding so a later show cannot display
-    /// a stale buffer for a frame.
-    warm_cleared: bool,
     /// Frames painted by this surface. Used by tests that prove unrelated
     /// host updates do not repaint the Dock.
     #[cfg(test)]
@@ -806,25 +800,10 @@ impl ShellView {
             popup_height_motion: None,
             launcher_menu: None,
             cached_snapshot: Default::default(),
-            warm_hidden: false,
-            warm_cleared: false,
             #[cfg(test)]
             render_count: 0,
         }
     }
-    /// Turn the prewarmed preview surface into the live hover popup.
-    pub(crate) fn show_warm_preview(&mut self, state: Arc<ViewState>) {
-        self.state = state;
-        self.warm_hidden = false;
-        self.warm_cleared = true;
-        self.cached_snapshot = Default::default();
-        self.popup_motion = None;
-        self.popup_height_motion = None;
-        self.popup_epoch = std::time::Instant::now();
-        self.popup_exit_at = None;
-        self.popup_exit_from = 1.;
-    }
-
     /// A launcher menu surface: one application's context menu as its own
     /// window over the launcher it was opened from.
     pub(crate) fn new_launcher_menu(
@@ -4043,18 +4022,6 @@ impl Render for ShellView {
         #[cfg(test)]
         {
             self.render_count += 1;
-        }
-        if self.warm_hidden {
-            // A parked preview must not intercept input or blur the output.
-            window.set_glass_region(Some(&[]));
-            window.set_input_region(Some(&[]));
-            if !self.warm_cleared {
-                // Force one more frame: the transparent buffer must reach the
-                // compositor before this surface can be reused.
-                self.warm_cleared = true;
-                window.request_animation_frame();
-            }
-            return div().size_full().into_any_element();
         }
         self.cache_images(cx);
         let snapshot = self.state.clone();
