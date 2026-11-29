@@ -21,10 +21,29 @@ struct PendingUpload {
 struct BladeAtlasState {
     gpu: Arc<gpu::Context>,
     upload_belt: BufferBelt,
+    /// Belts retired after a large one-off upload, destroyed once the frame that
+    /// used them has finished. A belt recycles every staging buffer it ever
+    /// allocated, so a full-screen image upload would otherwise pin a
+    /// full-screen staging buffer for the window's whole life.
+    retired_belts: Vec<(BufferBelt, gpu::SyncPoint)>,
+    large_upload: bool,
     storage: BladeAtlasStorage,
     tiles_by_key: FxHashMap<AtlasKey, AtlasTile>,
     initializations: Vec<AtlasTextureId>,
     uploads: Vec<PendingUpload>,
+}
+
+/// Uploads at least this large retire their belt afterwards. Small uploads
+/// (glyphs, icons) still reuse their 64 KiB chunks; one full-screen image does
+/// not justify keeping a staging buffer of that size resident.
+const LARGE_UPLOAD_BYTES: usize = 4 * 1024 * 1024;
+
+fn upload_belt() -> BufferBelt {
+    BufferBelt::new(BufferBeltDescriptor {
+        memory: gpu::Memory::Upload,
+        min_chunk_size: 0x10000,
+        alignment: 64, // Vulkan `optimalBufferCopyOffsetAlignment` on Intel XE
+    })
 }
 
 #[cfg(gles)]
@@ -34,6 +53,9 @@ impl BladeAtlasState {
     fn destroy(&mut self) {
         self.storage.destroy(&self.gpu);
         self.upload_belt.destroy(&self.gpu);
+        for (mut belt, _) in self.retired_belts.drain(..) {
+            belt.destroy(&self.gpu);
+        }
     }
 }
 
@@ -45,11 +67,9 @@ impl BladeAtlas {
     pub(crate) fn new(gpu: &Arc<gpu::Context>) -> Self {
         BladeAtlas(Mutex::new(BladeAtlasState {
             gpu: Arc::clone(gpu),
-            upload_belt: BufferBelt::new(BufferBeltDescriptor {
-                memory: gpu::Memory::Upload,
-                min_chunk_size: 0x10000,
-                alignment: 64, // Vulkan `optimalBufferCopyOffsetAlignment` on Intel XE
-            }),
+            upload_belt: upload_belt(),
+            retired_belts: Vec::new(),
+            large_upload: false,
             storage: BladeAtlasStorage::default(),
             tiles_by_key: Default::default(),
             initializations: Vec::new(),
@@ -63,12 +83,26 @@ impl BladeAtlas {
 
     pub fn before_frame(&self, gpu_encoder: &mut gpu::CommandEncoder) {
         let mut lock = self.0.lock();
+        let gpu = Arc::clone(&lock.gpu);
+        lock.retired_belts.retain_mut(|(belt, sync_point)| {
+            if gpu.wait_for(sync_point, 0) {
+                belt.destroy(&gpu);
+                false
+            } else {
+                true
+            }
+        });
         lock.flush(gpu_encoder);
     }
 
     pub fn after_frame(&self, sync_point: &gpu::SyncPoint) {
         let mut lock = self.0.lock();
         lock.upload_belt.flush(sync_point);
+        if lock.large_upload {
+            lock.large_upload = false;
+            let belt = std::mem::replace(&mut lock.upload_belt, upload_belt());
+            lock.retired_belts.push((belt, sync_point.clone()));
+        }
     }
 
     pub fn get_texture_info(&self, id: AtlasTextureId) -> BladeTextureInfo {
@@ -150,8 +184,8 @@ impl BladeAtlasState {
         kind: AtlasTextureKind,
     ) -> &mut BladeAtlasTexture {
         const DEFAULT_ATLAS_SIZE: Size<DevicePixels> = Size {
-            width: DevicePixels(1024),
-            height: DevicePixels(1024),
+            width: DevicePixels(512),
+            height: DevicePixels(512),
         };
 
         let size = min_size.max(&DEFAULT_ATLAS_SIZE);
@@ -166,6 +200,18 @@ impl BladeAtlasState {
                 format = gpu::TextureFormat::Bgra8Unorm;
                 usage = gpu::TextureUsage::COPY | gpu::TextureUsage::RESOURCE;
             }
+        }
+        if std::env::var_os("GPUI_TEXTURE_TRACE").is_some() {
+            let per_pixel = u64::from(format.block_info().size);
+            let bytes =
+                u64::from(size.width.0 as u32) * u64::from(size.height.0 as u32) * per_pixel;
+            eprintln!(
+                "[gpui-texture] atlas kind={:?} {}x{} {:.1} MiB",
+                kind,
+                size.width.0,
+                size.height.0,
+                bytes as f64 / (1024.0 * 1024.0),
+            );
         }
 
         let raw = self.gpu.create_texture(gpu::TextureDesc {
@@ -220,6 +266,9 @@ impl BladeAtlasState {
     }
 
     fn upload_texture(&mut self, id: AtlasTextureId, bounds: Bounds<DevicePixels>, bytes: &[u8]) {
+        if bytes.len() >= LARGE_UPLOAD_BYTES {
+            self.large_upload = true;
+        }
         let data = self.upload_belt.alloc_bytes(bytes, &self.gpu);
         self.uploads.push(PendingUpload { id, bounds, data });
     }

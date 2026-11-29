@@ -81,6 +81,42 @@ Clarion additions:
   Dock preview and opening its menu in one update made NVIDIA's WSI dereference
   the freed `wl_surface` in `vkGetPhysicalDeviceSurfaceCapabilitiesKHR` and
   crash the Shell (SIGSEGV).
+- `platform/blade/blade_renderer.rs`: the path rasterization targets (a
+  window-sized intermediate texture plus the optional window-sized MSAA texture
+  that resolves into it) are allocated on the first frame that actually draws a
+  path and released on resize, instead of once per window at creation. The Shell
+  draws vector paths only in popup silhouettes, the Control Center sheet, Dock
+  folder labels and the settings check mark, so every at-rest window (desktops,
+  bars, Docks) no longer pays for two full-window textures it never samples.
+  The Shell's own unit (`resources/clarion-shell.service`) pins
+  `ZED_PATH_SAMPLE_COUNT=1` for the remaining case: one open popup reallocates
+  the pair at its full-output size, so a single sample keeps that at a quarter
+  until the panel closes.
+- `platform/blade/blade_renderer.rs`: `ZED_DISPLAY_SYNC` selects the swapchain
+  presentation sync (`block`/`fifo`, `tear`/`immediate`, anything else is
+  upstream's `Recent`). Upstream asks for MAILBOX and three images but leaves
+  `max_image_count` at zero, so a driver is free to allocate a fourth
+  full-window image for every window; FIFO is sized to the driver's minimum and
+  stays tear-free, which is what Clarion's long-lived desktop, bar and Dock
+  surfaces want. The variable exists so the image count can be A/B measured by
+  restarting the Shell instead of rebuilding it.
+- `platform/blade/blade_atlas.rs`: the atlas upload belt is retired after any
+  single upload of 4 MiB or more and destroyed once that frame's sync point
+  completes. `blade_util`'s belt recycles every staging buffer it allocates and
+  sizes the chunk to the request, so a one-off full-screen image upload (the
+  desktop wallpaper, 3839x2160 BGRA) pinned a full-screen `Memory::Upload`
+  buffer in that window for the rest of the process's life; glyph and icon
+  uploads keep their 64 KiB chunks as before. `GPUI_TEXTURE_TRACE=1` makes
+  `blade_atlas.rs` log every atlas texture it creates and `blade_renderer.rs`
+  log every surface extent and path intermediate, which is how the Shell's
+  per-window texture inventory is measured from the journal.
+- `platform/blade/blade_atlas.rs`: the default atlas texture is 512x512 instead
+  of upstream's 1024x1024. The packer adds another texture when a tile does not
+  fit, so no tile changes — only the reserved-but-empty tail shrinks. Measured on
+  the Shell at rest (two desktops, two bars, two Docks): atlas memory fell from
+  67.6 MiB to 54.4 MiB and process memory from 333 MiB to 317 MiB, at the price
+  of 26 small textures instead of 12 large ones (more binding switches, of no
+  consequence to a desktop shell that draws a few dozen images per frame).
 - `platform/linux/wayland/client.rs`: `wl_registry::GlobalRemove` now drops the
   matching `wl_output` from the display and in-progress maps (tracked by
   registry name). The old TODO left a powered-off monitor in `cx.displays()`;
