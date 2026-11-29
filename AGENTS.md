@@ -57,7 +57,7 @@ sha256sum ~/.local/lib/clarion-shell/current/bin/clarion-shell
   `clarion-*.patch`）、`Cargo.toml` 的 `[patch]` 与 `rev`、以及上面的 third_party 段由
   `python3 -m pytest -q scripts/test_vendor_records.py` 交叉核对（fork 的基线版本、上游 rev、
   patch 涉及的文件是否还在）。改其中任一处先跑它；它失败就说明记录已经落后于代码。
-- 全量测试基线：`clarion-shell` **475 passed / 2 ignored**（2026-11-29 实测；旧的 223 是 Spotlight P1a 之前的数字）。
+- 全量测试基线：`clarion-shell` **484 passed / 2 ignored**（2026-11-29 实测，基座含 Stage Manager/桌面拖拽那批功能；旧的 475 是这批功能合入前的数字，223 更早）。
 - clippy 有既有基线警告（bin 5 条），不要新增；不要为了消警告去改无关代码。
 
 ## Shell 代码地图
