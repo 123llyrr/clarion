@@ -89,7 +89,7 @@ impl Default for StageRailTuning {
             reflow_ms: 280,
             hide_delay_ms: 3000,
             hover_ms: 170,
-            scroll_ms: 260,
+            scroll_ms: 160,
             texture_interval_ms: 100,
             close_button_size: 28.,
         }
@@ -124,6 +124,18 @@ fn wrap_signed(value: f64, total: f64) -> f64 {
 /// Stack the window thumbnails in the left rail, sliding them out by
 /// `reveal`. A strip taller than 70% of the working area becomes an infinite
 /// ring scrolled by `scroll`; cards crossing the viewport edges fade out.
+/// Vertical room the sheared card mesh adds outside its layout slot. The
+/// resting pose turns the right edge into the screen, so the projected quad is
+/// taller than the window slot; the rail must reserve that extra height or
+/// neighbouring cards overlap into one continuous strip.
+pub(super) fn projected_extra(size: Size<f64, Logical>, tuning: &StageRailTuning) -> f64 {
+    size.w * tuning.resting_angle.sin().abs() * tuning.shear
+}
+
+fn band_height(size: Size<f64, Logical>, tuning: &StageRailTuning) -> f64 {
+    size.h + projected_extra(size, tuning)
+}
+
 pub(super) fn rail_geometry(
     area: Rectangle<f64, Logical>,
     reveal: f64,
@@ -148,15 +160,20 @@ pub(super) fn rail_geometry(
         .iter()
         .map(|(id, window)| (*id, window.downscale(1. / scale)))
         .collect();
+    let bands: Vec<f64> = sizes
+        .iter()
+        .map(|(_, size)| band_height(*size, tuning))
+        .collect();
 
-    let content: f64 = sizes.iter().map(|(_, size)| size.h).sum::<f64>()
-        + tuning.gap * count.saturating_sub(1) as f64;
+    let content: f64 =
+        bands.iter().sum::<f64>() + tuning.gap * count.saturating_sub(1) as f64;
     // A ring period has one more gap: the seam keeps the same spacing instead
     // of butting the head straight into the tail.
     let total = content + tuning.gap;
     let viewport = (area.size.h * tuning.viewport_fraction).max(40.);
     let scrolling = content > viewport + 0.5;
-    let step = (base + tuning.gap) * tuning.scroll_fraction;
+    let average_band = bands.iter().sum::<f64>() / count as f64;
+    let step = (average_band + tuning.gap) * tuning.scroll_fraction;
 
     let reveal = reveal.clamp(0., 1.);
     // Cards slide out like a ribbon: at any moment the first card is
@@ -191,11 +208,20 @@ pub(super) fn rail_geometry(
     let stack_top = center - content / 2.;
     let mut cards = Vec::with_capacity(count * 2);
     let mut offset = 0.;
-    for (index, (id, size)) in sizes.into_iter().enumerate() {
+    for (index, ((id, size), band_h)) in sizes.into_iter().zip(bands).enumerate() {
         let card_height = size.h;
-        let card_top = offset;
-        let mid = offset + card_height / 2.;
-        offset += card_height + tuning.gap;
+        let extra = band_h - card_height;
+        // Resting pose turns the right edge away from the viewer, so the
+        // sheared mesh grows upward. Shift the slot down by the same amount to
+        // keep the projected cards centred in their reserved bands.
+        let lift = if tuning.resting_angle.sin() < 0. {
+            extra
+        } else {
+            0.
+        };
+        let band_top = offset;
+        let mid = band_top + band_h / 2.;
+        offset += band_h + tuning.gap;
         let lag = stagger * index as f64;
         let duration = (1. - lag).max(0.05);
         // Smoothstep each card locally so every card starts and ends at zero
@@ -218,17 +244,17 @@ pub(super) fn rail_geometry(
             let ring = mid - scroll;
             let base_pos = wrap_signed(ring, total);
             for (slot, shift) in placements.iter_mut().zip([0., -total, total]) {
-                let y = center + base_pos + shift - card_height / 2.;
-                let visible = (y + card_height).min(bottom) - y.max(top);
+                let band_top = center + base_pos + shift - band_h / 2.;
+                let visible = (band_top + band_h).min(bottom) - band_top.max(top);
                 if visible <= 0.5 {
                     continue;
                 }
                 // Fade by how much of the card actually entered the viewport:
                 // a sliver at the edge is faint, a full card is opaque.
-                *slot = Some((y, (visible / fade).clamp(0., 1.)));
+                *slot = Some((band_top + lift, (visible / fade).clamp(0., 1.)));
             }
         } else {
-            placements[0] = Some((stack_top + card_top, 1.));
+            placements[0] = Some((stack_top + band_top + lift, 1.));
         }
 
         for (y, edge_alpha) in placements.into_iter().flatten() {

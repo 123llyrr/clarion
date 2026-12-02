@@ -404,8 +404,13 @@ impl ShellView {
             .flex()
             .items_center()
             .justify_center()
-            .gap(px(scaled(4.)))
+            // Leave room for roughly one character between the mark and label.
+            .gap(px(scaled(13.)))
             .rounded_full()
+            // This floating tab carries a stronger rim than the sheet so it
+            // stays legible as its own button above the glass.
+            .border_2()
+            .border_color(p.fg.opacity(0.30))
             .hover(move |style| style.bg(p.line.opacity(0.35)))
             .cursor_pointer()
             .focusable()
@@ -434,10 +439,10 @@ impl ShellView {
             })
             .child(self.glyph(
                 &self.themed_glyph_path("settings-symbolic", "settings.svg"),
-                scaled(14.),
+                scaled(17.),
                 p,
             ))
-            .child(text("设置", 11., gpui::FontWeight::SEMIBOLD, p.fg))
+            .child(text("设置", 13., gpui::FontWeight::SEMIBOLD, p.fg))
             .into_any_element()
     }
 

@@ -89,6 +89,10 @@ pub(crate) struct StageRailCard {
 pub(crate) struct StageRailPlan {
     pub(crate) alpha: f32,
     pub(crate) cards: Vec<StageRailCard>,
+    /// Whether the periodic offscreen refresh may run this frame. Scrolling
+    /// and reveal animations reuse the cached card textures; forcing a
+    /// 100ms redraw of every visible window is what makes a long strip hitch.
+    pub(crate) refresh_textures: bool,
 }
 
 impl StageRailPlan {
@@ -369,14 +373,15 @@ impl StageManagerUi {
                 if !card.interactive {
                     return None;
                 }
+                let visual = self.card_visual(card);
                 let hit = if state.hover == Some(card.core_id) {
                     let area = match card.close {
-                        Some(close) => card.geometry.merge(close.rect),
-                        None => card.geometry,
+                        Some(close) => visual.merge(close.rect),
+                        None => visual,
                     };
                     area.contains(pos)
                 } else {
-                    card.geometry.contains(pos)
+                    visual.contains(pos)
                 };
                 hit.then_some(card.core_id)
             })
@@ -836,6 +841,15 @@ impl StageManagerUi {
         state.swap.as_ref().is_none_or(|anim| anim.is_done())
     }
 
+    /// The projected mesh bounds of one card. The slot only covers the window
+    /// texture; the sheared corners sit outside it, so hit testing must use the
+    /// same projection the renderer draws.
+    fn card_visual(&self, card: &StageRailCard) -> Rectangle<f64, Logical> {
+        mesh::card_mesh_area(card, self.tuning.shear)
+            .map(|(area, _)| area)
+            .unwrap_or(card.geometry)
+    }
+
     /// Thumbnail under a position in output coordinates, when the rail is open.
     pub fn card_at(&self, output: &Output, pos: Point<f64, Logical>) -> Option<u64> {
         let outputs = self.outputs.borrow();
@@ -846,7 +860,7 @@ impl StageManagerUi {
         state
             .cards
             .iter()
-            .find(|card| card.interactive && card.geometry.contains(pos))
+            .find(|card| card.interactive && self.card_visual(card).contains(pos))
             .map(|card| card.core_id)
     }
 
@@ -1167,6 +1181,7 @@ impl StageManagerUi {
         );
         cards.extend(collecting_cards);
         cards.extend(restoring_cards);
+        let mut normal_cards = Vec::with_capacity(geometry.cards.len());
         for (core_id, rect, alpha) in geometry.cards {
             // A window in flight is drawn by its own animated rect.
             if flying_ids.contains(&core_id)
@@ -1253,7 +1268,7 @@ impl StageManagerUi {
                         alpha: lift as f32,
                     }
                 });
-            cards.push(StageRailCard {
+            normal_cards.push(StageRailCard {
                 core_id,
                 geometry,
                 angle,
@@ -1262,6 +1277,12 @@ impl StageManagerUi {
                 interactive: true,
             });
         }
+        // Draw top-to-bottom. The slots no longer overlap thanks to the
+        // projected band height, but a transient animation can still cross
+        // them; list order gives that case a stable z-order, with the lower
+        // card in front just as the short strip draws it.
+        normal_cards.sort_by(|a, b| a.geometry.loc.y.total_cmp(&b.geometry.loc.y));
+        cards.extend(normal_cards);
         if state
             .reflow
             .as_ref()
@@ -1314,6 +1335,14 @@ impl StageManagerUi {
             .retain(|texture| live.contains(&texture.core_id));
         state.cards = cards.clone();
 
+        // Texture refresh is a 10Hz timer in the render path. During any rail
+        // animation we only want the first texture for a new card; refreshing
+        // every visible window mid-scroll is what produces the periodic hitch.
+        let refresh_textures = state.scroll_anim.is_none()
+            && state.reveal_anim.is_none()
+            && state.reflow.is_none()
+            && state.swap.is_none();
+
         StageRailPlan {
             // The per-card progress already fades each thumbnail in, so the
             // whole-rail fade only needs to cover the very start. A collect
@@ -1324,6 +1353,7 @@ impl StageManagerUi {
                 1.
             },
             cards,
+            refresh_textures,
         }
     }
 

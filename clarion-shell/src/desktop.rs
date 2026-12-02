@@ -2,6 +2,7 @@
 //! Native desktop files and wallpaper. Filesystem scans, image decoding and file
 //! operations run on a bounded worker; rendering uses only immutable snapshots.
 //! The former per-output desktop layout files are intentionally never rewritten.
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::{CString, OsString};
 use std::fs::{self, File, OpenOptions};
@@ -16,6 +17,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context as _, Result};
 use async_channel::Sender;
+use clarion_launcher::catalog::AppCatalog;
 use gpui::prelude::*;
 use gpui::*;
 use image::ImageReader;
@@ -43,6 +45,26 @@ const DESKTOP_LABEL_WIDTH: f32 = 104.;
 const DESKTOP_EDIT_FIELD_HEIGHT: f32 = 28.;
 const DESKTOP_EDIT_FIELD_RADIUS: f32 = 7.;
 
+/// Desktop file clipboard. It is thread-local because the Shell UI and all of
+/// its `DesktopView`s live on one thread; separate test threads stay isolated.
+#[derive(Clone, Debug)]
+struct DesktopClipboard {
+    paths: Vec<PathBuf>,
+    cut: bool,
+}
+
+thread_local! {
+    static DESKTOP_CLIPBOARD: RefCell<Option<DesktopClipboard>> = const { RefCell::new(None) };
+}
+
+fn desktop_clipboard() -> Option<DesktopClipboard> {
+    DESKTOP_CLIPBOARD.with(|clipboard| clipboard.borrow().clone())
+}
+
+fn set_desktop_clipboard(clipboard: Option<DesktopClipboard>) {
+    DESKTOP_CLIPBOARD.with(|slot| *slot.borrow_mut() = clipboard);
+}
+
 actions!(
     clarion_desktop,
     [
@@ -50,6 +72,9 @@ actions!(
         RenameSelection,
         TrashSelection,
         SelectAllEntries,
+        CopySelection,
+        CutSelection,
+        PasteSelection,
         GetInfo,
         QuickLook,
         NewFolder,
@@ -70,6 +95,12 @@ pub enum DesktopAction {
     Open(PathBuf),
     /// Open one file through the desktop's application chooser.
     OpenWith(PathBuf),
+    /// Launch one file with a specific desktop entry chosen from the Open With
+    /// flyout, without first opening the chooser.
+    LaunchWith {
+        desktop_file: PathBuf,
+        path: PathBuf,
+    },
     /// Show one file in the shell's quick previewer (GNOME Sushi, the same
     /// window Nautilus opens on space).
     Preview(PathBuf),
@@ -80,6 +111,8 @@ pub enum DesktopAction {
     Reveal(PathBuf),
     /// Move one path (from any folder) to the trash.
     Trash(PathBuf),
+    /// Rescan a folder popup after a copy or move finished in the worker.
+    RefreshFolder(PathBuf),
     /// Show the finished inspector card as a modal on the desktop's output.
     Info {
         output: String,
@@ -124,6 +157,7 @@ struct Inspector {
     path: Option<PathBuf>,
 }
 
+#[derive(Debug)]
 enum Work {
     Inspect {
         generation: u64,
@@ -139,6 +173,12 @@ enum Work {
     SetOrder(Vec<String>),
     AutoArrange,
     MoveInto {
+        paths: Vec<PathBuf>,
+        target: PathBuf,
+    },
+    /// Move files that were picked from a Dock folder, which may live outside
+    /// the desktop directory.
+    MoveAny {
         paths: Vec<PathBuf>,
         target: PathBuf,
     },
@@ -373,6 +413,9 @@ impl Render for DesktopDragPreview {
 pub struct DesktopView {
     output: String,
     actions: Sender<DesktopAction>,
+    /// The application catalog as of the last Host update. It only feeds the
+    /// context menu's Open With flyout; the Host owns the authoritative copy.
+    catalog: Arc<AppCatalog>,
     preview: bool,
     entries: Vec<DesktopEntry>,
     directory: Option<PathBuf>,
@@ -422,6 +465,9 @@ impl DesktopView {
             KeyBinding::new("super-o", OpenSelection, Some("ClarionDesktop")),
             KeyBinding::new("super-down", OpenSelection, Some("ClarionDesktop")),
             KeyBinding::new("super-a", SelectAllEntries, Some("ClarionDesktop")),
+            KeyBinding::new("super-c", CopySelection, Some("ClarionDesktop")),
+            KeyBinding::new("super-x", CutSelection, Some("ClarionDesktop")),
+            KeyBinding::new("super-v", PasteSelection, Some("ClarionDesktop")),
             KeyBinding::new("super-i", GetInfo, Some("ClarionDesktop")),
             KeyBinding::new("super-y", QuickLook, Some("ClarionDesktop")),
             KeyBinding::new("super-backspace", TrashSelection, Some("ClarionDesktop")),
@@ -444,6 +490,7 @@ impl DesktopView {
         output: String,
         environment: HashMap<String, String>,
         actions: Sender<DesktopAction>,
+        catalog: Arc<AppCatalog>,
         preview: bool,
         appearance: SurfaceAppearance,
         cx: &mut Context<Self>,
@@ -540,6 +587,7 @@ impl DesktopView {
         Self {
             output,
             actions,
+            catalog,
             preview,
             entries: Vec::new(),
             directory: None,
@@ -593,6 +641,12 @@ impl DesktopView {
             self.reserved_edges = edges;
             cx.notify();
         }
+    }
+
+    /// Replace the catalog snapshot used by the Open With flyout. The Host
+    /// owns the catalog and pushes a fresh copy whenever it reloads.
+    pub fn set_catalog(&mut self, catalog: Arc<AppCatalog>, _cx: &mut Context<Self>) {
+        self.catalog = catalog;
     }
 
     /// Mirrors the shell's opacity, frost and theme controls into the desktop
@@ -651,6 +705,11 @@ impl DesktopView {
                 .is_some_and(|entry| entry.kind == EntryKind::Image),
         };
         let selected = target.clone().or_else(|| self.selected.clone());
+        let open_with_apps = selected
+            .as_deref()
+            .map(|path| crate::mime::open_with_apps(&self.catalog, path))
+            .unwrap_or_default();
+        let can_paste = desktop_clipboard().is_some();
         let reserved = self.reserved_edges;
         let appearance = self.appearance;
         let bounds = Bounds::new(point(px(0.), px(0.)), size(px(width), px(height)));
@@ -676,6 +735,8 @@ impl DesktopView {
                     appearance,
                     has_selection,
                     has_image,
+                    can_paste,
+                    open_with_apps,
                     selected,
                     target,
                     cx,
@@ -748,19 +809,24 @@ impl DesktopView {
         self.last_notice = None;
     }
 
-    fn enqueue(&mut self, work: Work, cx: &mut Context<Self>) {
+    fn enqueue(&mut self, work: Work, cx: &mut Context<Self>) -> bool {
         if self.preview && !matches!(work, Work::Refresh) {
             self.send_notice("预览模式不会修改文件", cx);
-            return;
+            return false;
         }
-        match self.work.try_send(work) {
+        let sent = match self.work.try_send(work) {
             Ok(()) => {
                 self.busy = true;
                 self.clear_notice();
+                true
             }
-            Err(_) => self.send_notice("文件操作正在处理中，请稍后重试", cx),
-        }
+            Err(_) => {
+                self.send_notice("文件操作正在处理中，请稍后重试", cx);
+                false
+            }
+        };
         cx.notify();
+        sent
     }
 
     pub(crate) fn send(&mut self, action: DesktopAction, cx: &mut Context<Self>) {
@@ -860,6 +926,140 @@ impl DesktopView {
             .filter(|entry| self.selected_many.contains(&entry.path))
             .map(|entry| entry.path.clone())
             .collect()
+    }
+
+    /// Copy or cut the selected desktop entries into the Shell's file
+    /// clipboard. Only direct children of the desktop directory are valid.
+    pub(crate) fn copy_selection(&mut self, cut: bool, cx: &mut Context<Self>) {
+        if self.preview {
+            self.send_notice("预览模式不会修改文件", cx);
+            return;
+        }
+        let paths: Vec<PathBuf> = self
+            .selection()
+            .into_iter()
+            .filter(|path| path.parent() == self.directory.as_deref())
+            .collect();
+        if paths.is_empty() {
+            return;
+        }
+        set_desktop_clipboard(Some(DesktopClipboard { paths, cut }));
+        self.close_menu(cx);
+        cx.notify();
+    }
+
+    /// Paste the Shell's file clipboard into the selected folder, or onto the
+    /// desktop when the selection is not a folder.
+    pub(crate) fn paste(&mut self, cx: &mut Context<Self>) {
+        if self.preview {
+            self.send_notice("预览模式不会修改文件", cx);
+            return;
+        }
+        let Some(clipboard) = desktop_clipboard() else {
+            return;
+        };
+        let Some(directory) = self.directory.clone() else {
+            return;
+        };
+        let target = self
+            .selected
+            .as_ref()
+            .filter(|path| path.is_dir())
+            .cloned()
+            .unwrap_or(directory);
+        self.close_menu(cx);
+        if clipboard.cut {
+            let paths: Vec<PathBuf> = clipboard
+                .paths
+                .into_iter()
+                .filter(|path| path.parent() != Some(target.as_path()))
+                .collect();
+            if paths.is_empty() {
+                cx.notify();
+                return;
+            }
+            if self.enqueue(Work::MoveInto { paths, target }, cx) {
+                set_desktop_clipboard(None);
+            }
+        } else {
+            self.enqueue(
+                Work::CopyInto {
+                    paths: clipboard.paths,
+                    target,
+                },
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    /// Copy or cut one path that the Dock folder menu targets. Unlike the
+    /// grid selection this does not require the path to live on the desktop.
+    pub(crate) fn copy_path(&mut self, path: PathBuf, cut: bool, cx: &mut Context<Self>) {
+        if self.preview {
+            self.send_notice("预览模式不会修改文件", cx);
+            return;
+        }
+        set_desktop_clipboard(Some(DesktopClipboard {
+            paths: vec![path],
+            cut,
+        }));
+        self.close_menu(cx);
+        cx.notify();
+    }
+
+    /// Paste the Shell's file clipboard beside one Dock folder entry: into the
+    /// folder itself when the target is a folder, otherwise into its parent.
+    pub(crate) fn paste_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if self.preview {
+            self.send_notice("预览模式不会修改文件", cx);
+            return;
+        }
+        let Some(clipboard) = desktop_clipboard() else {
+            return;
+        };
+        let target = if path.is_dir() {
+            path
+        } else {
+            let Some(parent) = path.parent() else {
+                return;
+            };
+            parent.to_path_buf()
+        };
+        self.close_menu(cx);
+        let changed = target.clone();
+        if clipboard.cut {
+            let paths: Vec<PathBuf> = clipboard
+                .paths
+                .into_iter()
+                .filter(|path| path.parent() != Some(target.as_path()))
+                .collect();
+            if paths.is_empty() {
+                cx.notify();
+                return;
+            }
+            if self.enqueue(
+                Work::MoveAny {
+                    paths,
+                    target: target.clone(),
+                },
+                cx,
+            ) {
+                set_desktop_clipboard(None);
+            }
+        } else {
+            self.enqueue(
+                Work::CopyInto {
+                    paths: clipboard.paths,
+                    target,
+                },
+                cx,
+            );
+        }
+        // The Dock folder popup has its own scan; refresh it after the worker
+        // has had time to settle the copy or move.
+        let _ = self.actions.try_send(DesktopAction::RefreshFolder(changed));
+        cx.notify();
     }
 
     pub(crate) fn select_all(&mut self, cx: &mut Context<Self>) {
@@ -1293,6 +1493,11 @@ impl Render for DesktopView {
             )
             .on_action(cx.listener(|this, _: &TrashSelection, _, cx| this.trash(cx)))
             .on_action(cx.listener(|this, _: &SelectAllEntries, _, cx| this.select_all(cx)))
+            .on_action(
+                cx.listener(|this, _: &CopySelection, _, cx| this.copy_selection(false, cx)),
+            )
+            .on_action(cx.listener(|this, _: &CutSelection, _, cx| this.copy_selection(true, cx)))
+            .on_action(cx.listener(|this, _: &PasteSelection, _, cx| this.paste(cx)))
             .on_action(cx.listener(|this, _: &GetInfo, _, cx| this.inspect(false, cx)))
             .on_action(cx.listener(|this, _: &QuickLook, _, cx| this.inspect(true, cx)))
             .on_action(
@@ -1801,7 +2006,7 @@ impl Render for DesktopView {
                                     .child(
                                         div()
                                             .id("desktop-inspector-close")
-                                            .size(px(12.))
+                                            .size(px(crate::view::POPUP_CLOSE_SIZE))
                                             .rounded_full()
                                             .bg(rgb(0xff5f57))
                                             .cursor_pointer()
@@ -2320,10 +2525,18 @@ fn unique_destination(target: &Path, name: &std::ffi::OsStr) -> Result<PathBuf> 
 /// Move desktop items into a folder. Used when a desktop drag lands on a
 /// folder tile; the source must stay inside the desktop directory.
 fn move_into(directory: &Path, paths: &[PathBuf], target: &Path) -> Result<()> {
+    for path in paths {
+        validate_source(directory, path)?;
+    }
+    move_any(paths, target)
+}
+
+/// The desktop grid restricts sources to its own directory, but the Dock's
+/// folder menu can cut items from anywhere the user pinned.
+fn move_any(paths: &[PathBuf], target: &Path) -> Result<()> {
     anyhow::ensure!(target.is_dir(), "目标不是文件夹");
     let target_canonical = target.canonicalize().context("无法定位目标文件夹")?;
     for path in paths {
-        validate_source(directory, path)?;
         let source_canonical = path.canonicalize().context("无法定位要移动的项目")?;
         anyhow::ensure!(
             !target_canonical.starts_with(&source_canonical),
@@ -2555,6 +2768,7 @@ fn worker(
                         Work::SetOrder(order) => save_desktop_order(&environment, &directory, &order),
                         Work::AutoArrange => save_desktop_order(&environment, &directory, &[]),
                         Work::MoveInto { paths, target } => move_into(&directory, &paths, &target),
+                        Work::MoveAny { paths, target } => move_any(&paths, &target),
                         Work::CopyInto { paths, target } => copy_into(&paths, &target),
                         Work::CreateFolder(name) => create_folder(&directory, &name).map(|path| {
                             let _ = updates.send_blocking(Update::Created(path));
@@ -2628,72 +2842,6 @@ mod tests {
             ),
         ]
         .into()
-    }
-
-    fn test_desktop<'a>(
-        cx: &'a mut TestAppContext,
-        directory: &Path,
-    ) -> (
-        Entity<DesktopView>,
-        &'a mut VisualTestContext,
-        mpsc::Receiver<Work>,
-        async_channel::Receiver<DesktopAction>,
-    ) {
-        let entries = scan(directory).unwrap();
-        let (actions, received_actions) = async_channel::unbounded();
-        let (work, received_work) = mpsc::sync_channel(16);
-        cx.update(|cx| {
-            TextInput::bind_keys(cx);
-            DesktopView::bind_keys(cx);
-        });
-        let (view, visual) = cx.add_window_view(|window, cx| {
-            let input = cx.new(TextInput::new);
-            cx.subscribe(
-                &input,
-                |this: &mut DesktopView, _, QueryChanged(name), cx| {
-                    this.rename_name = name.clone();
-                    cx.notify();
-                },
-            )
-            .detach();
-            let focus = cx.focus_handle();
-            window.focus(&focus);
-            window.activate_window();
-            DesktopView {
-                output: "isolated".into(),
-                actions,
-                preview: false,
-                entries,
-                directory: Some(directory.to_path_buf()),
-                wallpaper: None,
-                selected: None,
-                selected_many: BTreeSet::new(),
-                selection_anchor: None,
-                marquee: None,
-                labels: HashMap::new(),
-                new_folder: false,
-                inspector: None,
-                inspection_generation: 0,
-                menu: None,
-                menu_target: None,
-                menu_window: None,
-                own_window: None,
-                rename: None,
-                rename_name: String::new(),
-                input,
-                focus,
-                last_notice: None,
-                busy: false,
-                work,
-                alive: Arc::new(AtomicBool::new(true)),
-                scroll: ScrollHandle::new(),
-                reserved_edges: [0.; 4],
-                appearance: Default::default(),
-                drop_target: None,
-                drop_slot: None,
-            }
-        });
-        (view, visual, received_work, received_actions)
     }
 
     #[test]
@@ -2773,7 +2921,7 @@ mod tests {
         for name in ["first.txt", "second.txt", "third.txt"] {
             fs::write(directory.join(name), name).unwrap();
         }
-        let (view, visual, _work, _actions) = test_desktop(cx, &directory);
+        let (view, visual, _actions, _work) = desktop_fixture(cx, &directory);
         let first = directory.join("first.txt");
         let second = directory.join("second.txt");
         let third = directory.join("third.txt");
@@ -2800,7 +2948,7 @@ mod tests {
         fs::write(directory.join("first.txt"), b"first").unwrap();
         let dropped = root.path().join("dropped.txt");
         fs::write(&dropped, b"outside").unwrap();
-        let (view, visual, work, _actions) = test_desktop(cx, &directory);
+        let (view, visual, _actions, work) = desktop_fixture(cx, &directory);
         let empty = visual.update(|window, cx| {
             let grid = view.read(cx).grid(window);
             grid.origin + point(px(2.), px(grid.content_height() - 8.))
@@ -2828,7 +2976,7 @@ mod tests {
         fs::create_dir(&folder).unwrap();
         let file = directory.join("note.txt");
         fs::write(&file, b"note").unwrap();
-        let (view, visual, work, _actions) = test_desktop(cx, &directory);
+        let (view, visual, _actions, work) = desktop_fixture(cx, &directory);
         let position = visual.update(|window, cx| {
             let grid = view.read(cx).grid(window);
             let index = view
@@ -2862,7 +3010,7 @@ mod tests {
             fs::write(directory.join(name), name).unwrap();
         }
         let second = directory.join("second.txt");
-        let (view, visual, work, _actions) = test_desktop(cx, &directory);
+        let (view, visual, _actions, work) = desktop_fixture(cx, &directory);
         let first_cell = visual.update(|window, cx| {
             let grid = view.read(cx).grid(window);
             grid.origin + grid.tile(0).center()
@@ -2884,6 +3032,73 @@ mod tests {
         view.read_with(visual, |view, _| {
             assert_eq!(view.entries[0].name, "second.txt");
         });
+    }
+
+    #[gpui::test]
+    fn copy_cut_and_paste_desktop_entries(cx: &mut TestAppContext) {
+        set_desktop_clipboard(None);
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("Desktop");
+        fs::create_dir(&directory).unwrap();
+        for name in ["first.txt", "second.txt"] {
+            fs::write(directory.join(name), name).unwrap();
+        }
+        let target = directory.join("Target");
+        fs::create_dir(&target).unwrap();
+        let first = directory.join("first.txt");
+        let second = directory.join("second.txt");
+        let (view, visual, _actions, work) = desktop_fixture(cx, &directory);
+
+        view.update(visual, |view, cx| {
+            view.selected = Some(first.clone());
+            view.selection_anchor = Some(first.clone());
+            view.selected_many = [first.clone(), second.clone()].into();
+            view.copy_selection(false, cx);
+        });
+        let clipboard = desktop_clipboard().expect("copy fills the clipboard");
+        assert_eq!(clipboard.paths, vec![first.clone(), second.clone()]);
+        assert!(!clipboard.cut);
+
+        view.update(visual, |view, cx| {
+            view.selected = Some(target.clone());
+            view.selection_anchor = Some(target.clone());
+            view.selected_many = [target.clone()].into();
+            view.paste(cx);
+        });
+        assert!(matches!(
+            work.try_recv(),
+            Ok(Work::CopyInto { paths, target: pasted })
+                if paths == vec![first.clone(), second.clone()] && pasted == target
+        ));
+
+        // Cutting into the same directory is a no-op and keeps the clipboard
+        // available for a folder target.
+        view.update(visual, |view, cx| {
+            view.selected = Some(first.clone());
+            view.selection_anchor = Some(first.clone());
+            view.selected_many = [first.clone()].into();
+            view.copy_selection(true, cx);
+            view.selected = None;
+            view.selection_anchor = None;
+            view.selected_many.clear();
+            view.paste(cx);
+        });
+        assert!(work.try_recv().is_err());
+        assert!(desktop_clipboard().is_some_and(|clipboard| clipboard.cut));
+
+        view.update(visual, |view, cx| {
+            view.selected = Some(target.clone());
+            view.selection_anchor = Some(target.clone());
+            view.selected_many = [target.clone()].into();
+            view.paste(cx);
+        });
+        assert!(matches!(
+            work.try_recv(),
+            Ok(Work::MoveInto { paths, target: pasted })
+                if paths == vec![first.clone()] && pasted == target
+        ));
+        assert!(desktop_clipboard().is_none());
+        set_desktop_clipboard(None);
     }
 
     #[test]
@@ -3039,6 +3254,19 @@ mod tests {
         async_channel::Receiver<DesktopAction>,
         mpsc::Receiver<Work>,
     ) {
+        desktop_fixture_with_catalog(cx, directory, Arc::new(AppCatalog::default()))
+    }
+
+    fn desktop_fixture_with_catalog<'a>(
+        cx: &'a mut TestAppContext,
+        directory: &Path,
+        catalog: Arc<AppCatalog>,
+    ) -> (
+        Entity<DesktopView>,
+        &'a mut VisualTestContext,
+        async_channel::Receiver<DesktopAction>,
+        mpsc::Receiver<Work>,
+    ) {
         let entries = scan(directory).unwrap();
         let (actions, received_actions) = async_channel::unbounded();
         let (work, received_work) = mpsc::sync_channel(16);
@@ -3066,6 +3294,7 @@ mod tests {
             DesktopView {
                 output: "isolated".into(),
                 actions,
+                catalog,
                 preview: false,
                 entries,
                 directory: Some(directory.to_path_buf()),
@@ -3102,6 +3331,7 @@ mod tests {
 
     #[gpui::test]
     fn rename_and_context_menu_use_the_compact_shell_style(cx: &mut TestAppContext) {
+        set_desktop_clipboard(None);
         let root = tempfile::tempdir().unwrap();
         let directory = root.path().join("Desktop");
         fs::create_dir(&directory).unwrap();
@@ -3170,6 +3400,31 @@ mod tests {
             f32::from(row.size.height) <= 28.,
             "menu rows stay compact: {row:?}"
         );
+        assert!(
+            f32::from(row.origin.x) - f32::from(card.origin.x) >= 6.,
+            "menu content keeps an inset from the rounded edge: {row:?} vs {card:?}"
+        );
+        for id in [
+            "desktop-copy",
+            "desktop-cut",
+            "desktop-menu-icon-desktop-copy",
+            "desktop-menu-icon-desktop-cut",
+            "desktop-menu-hint-desktop-copy",
+            "desktop-menu-hint-desktop-cut",
+            "desktop-menu-hint-desktop-trash",
+        ] {
+            assert!(
+                menu.debug_bounds(id).is_some(),
+                "the clipboard command {id} is painted"
+            );
+        }
+        let hint = menu
+            .debug_bounds("desktop-menu-hint-desktop-copy")
+            .expect("the copy shortcut is painted");
+        assert!(
+            hint.right() <= card.right() - px(10.) && hint.right() >= card.right() - px(22.),
+            "shortcut hints are right aligned inside the card: {hint:?} vs {card:?}"
+        );
         for id in [
             "desktop-menu-separator-0",
             "desktop-menu-separator-1",
@@ -3200,8 +3455,8 @@ mod tests {
             );
         }
         assert_eq!(
-            menu_entity.read_with(&menu, |menu, _| menu.glass),
-            Some(card),
+            menu_entity.read_with(&menu, |menu, _| menu.glass.clone()),
+            Some(vec![card]),
             "the frosted mask must be the exact painted card outline"
         );
         view.update(visual, |view, cx| {
@@ -3260,6 +3515,202 @@ mod tests {
             visual.cx.windows().len(),
             windows_before.len(),
             "escape must dismiss the menu surface"
+        );
+    }
+
+    fn open_entry_menu(
+        view: &Entity<DesktopView>,
+        visual: &mut VisualTestContext,
+        path: &Path,
+    ) -> VisualTestContext {
+        let path = path.to_path_buf();
+        visual.update(|window, cx| {
+            let _ = view.update(cx, |view, cx| {
+                view.open_entry_menu(path, point(px(240.), px(180.)), window, cx)
+            });
+        });
+        visual.run_until_parked();
+        let handle = view
+            .read_with(visual, |view, _| view.menu_window)
+            .expect("the entry menu opens its overlay");
+        let menu = VisualTestContext::from_window(*handle, &visual.cx);
+        menu.run_until_parked();
+        menu
+    }
+
+    #[gpui::test]
+    fn dock_folder_entries_offer_copy_cut_and_paste(cx: &mut TestAppContext) {
+        set_desktop_clipboard(None);
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("Desktop");
+        let pinned = root.path().join("Pinned");
+        let target = pinned.join("Target");
+        fs::create_dir_all(&directory).unwrap();
+        fs::create_dir_all(&target).unwrap();
+        let source = pinned.join("notes.txt");
+        fs::write(&source, b"notes").unwrap();
+        let (view, visual, _actions, work) = desktop_fixture(cx, &directory);
+
+        let mut menu = open_entry_menu(&view, visual, &source);
+        for id in [
+            "desktop-copy",
+            "desktop-cut",
+            "desktop-menu-hint-desktop-copy",
+            "desktop-menu-hint-desktop-cut",
+        ] {
+            assert!(
+                menu.debug_bounds(id).is_some(),
+                "the Dock folder entry menu paints {id}"
+            );
+        }
+        assert!(
+            menu.debug_bounds("desktop-paste").is_none(),
+            "paste is hidden while the Shell clipboard is empty"
+        );
+        let copy = menu
+            .debug_bounds("desktop-copy")
+            .expect("the copy row is painted");
+        menu.simulate_click(copy.center(), Modifiers::default());
+        visual.run_until_parked();
+        let clipboard = desktop_clipboard().expect("copy fills the Shell clipboard");
+        assert_eq!(clipboard.paths, vec![source.clone()]);
+        assert!(!clipboard.cut);
+
+        let mut menu = open_entry_menu(&view, visual, &source);
+        let cut = menu
+            .debug_bounds("desktop-cut")
+            .expect("the cut row is painted");
+        menu.simulate_click(cut.center(), Modifiers::default());
+        visual.run_until_parked();
+        assert!(
+            desktop_clipboard().is_some_and(|clipboard| clipboard.cut),
+            "cut marks the Shell clipboard"
+        );
+
+        let mut menu = open_entry_menu(&view, visual, &target);
+        let paste = menu
+            .debug_bounds("desktop-paste")
+            .expect("paste appears once the clipboard has an entry");
+        menu.simulate_click(paste.center(), Modifiers::default());
+        visual.run_until_parked();
+        match work.try_recv() {
+            Ok(Work::MoveAny { paths, target: into }) => {
+                assert_eq!(paths, vec![source]);
+                assert_eq!(into, target);
+            }
+            other => panic!("cut paste must move the entry: {other:?}"),
+        }
+        assert!(
+            desktop_clipboard().is_none(),
+            "a completed cut clears the Shell clipboard"
+        );
+        set_desktop_clipboard(None);
+    }
+
+    #[gpui::test]
+    fn the_open_with_row_reveals_a_flyout_of_matching_apps(cx: &mut TestAppContext) {
+        set_desktop_clipboard(None);
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("Desktop");
+        fs::create_dir(&directory).unwrap();
+        fs::write(directory.join("first.txt"), b"keep").unwrap();
+
+        // Build a tiny catalog instead of reading the host's applications, so
+        // the flyout contents and order are deterministic.
+        let data = root.path().join("data");
+        fs::create_dir_all(data.join("applications")).unwrap();
+        for name in ["Reader", "Writer"] {
+            fs::write(
+                data.join("applications")
+                    .join(format!("{}.desktop", name.to_lowercase())),
+                format!(
+                    "[Desktop Entry]\nType=Application\nName={name}\nExec=/bin/true\nMimeType=text/plain;\n"
+                ),
+            )
+            .unwrap();
+        }
+        let mut catalog_environment = HashMap::new();
+        catalog_environment.insert("XDG_DATA_HOME".into(), data.to_string_lossy().into_owned());
+        catalog_environment.insert(
+            "XDG_DATA_DIRS".into(),
+            root.path().join("system").to_string_lossy().into_owned(),
+        );
+        let catalog = Arc::new(AppCatalog::load(&catalog_environment).unwrap());
+        assert_eq!(catalog.apps().len(), 2, "the fixture owns the catalog");
+
+        let (view, visual, actions, _work) =
+            desktop_fixture_with_catalog(cx, &directory, catalog);
+        let tile = visual.update(|window, cx| {
+            let grid = view.read(cx).grid(window);
+            Bounds::new(grid.origin + grid.tile(0).origin, grid.tile(0).size)
+        });
+        visual.simulate_click(tile.center(), Modifiers::default());
+        visual.simulate_mouse_down(tile.center(), MouseButton::Right, Modifiers::default());
+        visual.run_until_parked();
+
+        let handle = view
+            .read_with(visual, |view, _| view.menu_window)
+            .expect("the desktop records its menu surface");
+        let menu_entity = handle
+            .root(&mut visual.cx)
+            .expect("the menu surface has a root view");
+        let mut menu = VisualTestContext::from_window(*handle, &visual.cx);
+        menu.run_until_parked();
+        let card = menu
+            .debug_bounds("desktop-context-menu")
+            .expect("the primary menu is painted");
+        assert!(
+            menu.debug_bounds("desktop-context-submenu").is_none(),
+            "the flyout stays closed until the Open With row is hovered"
+        );
+
+        let open_with = menu
+            .debug_bounds("desktop-open-with")
+            .expect("the Open With row is painted");
+        menu.simulate_mouse_move(open_with.center(), None, Modifiers::default());
+        menu.run_until_parked();
+        let flyout = menu
+            .debug_bounds("desktop-context-submenu")
+            .expect("hovering Open With reveals the flyout");
+        assert!(
+            flyout.left() >= card.right() + px(2.) || flyout.right() <= card.left() - px(2.),
+            "the flyout sits beside the primary card: {flyout:?} vs {card:?}"
+        );
+        let reader = menu
+            .debug_bounds("desktop-menu-open-with-0")
+            .expect("the first matching application is listed");
+        let writer = menu
+            .debug_bounds("desktop-menu-open-with-1")
+            .expect("the second matching application is listed");
+        assert!(
+            reader.origin.y < writer.origin.y,
+            "the flyout keeps the catalog's alphabetical order"
+        );
+        assert!(
+            menu.debug_bounds("desktop-open-with-other").is_some(),
+            "the chooser escape hatch stays available"
+        );
+        assert_eq!(
+            menu_entity.read_with(&menu, |menu, _| menu.glass.clone()),
+            Some(vec![card, flyout]),
+            "both rounded cards get a frost region"
+        );
+
+        menu.simulate_click(reader.center(), Modifiers::default());
+        visual.run_until_parked();
+        match actions.try_recv() {
+            Ok(DesktopAction::LaunchWith {
+                desktop_file,
+                path,
+            }) => {
+                assert_eq!(desktop_file, data.join("applications/reader.desktop"));
+                assert_eq!(path, directory.join("first.txt"));
+            }
+            other => panic!("the app row must launch its desktop entry: {other:?}"),
+        }
+        assert!(
+            view.read_with(visual, |view, _| view.menu_window.is_none()),
+            "choosing an app closes the menu surface"
         );
     }
 
@@ -3346,6 +3797,7 @@ mod tests {
             DesktopView {
                 output: "isolated".into(),
                 actions,
+                catalog: Arc::new(AppCatalog::default()),
                 preview: false,
                 entries,
                 directory: Some(directory.clone()),

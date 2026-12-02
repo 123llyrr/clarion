@@ -177,9 +177,10 @@ impl StageManagerUi {
             let stale = texture.last_gles.is_none()
                 || texture.rendered_size != Some(slot)
                 || texture.rendered_scale != Some(output_scale)
-                || texture.rendered_at.is_none_or(|at| {
-                    at.elapsed().as_millis() as u64 >= self.tuning.texture_interval_ms
-                });
+                || (plan.refresh_textures
+                    && texture.rendered_at.is_none_or(|at| {
+                        at.elapsed().as_millis() as u64 >= self.tuning.texture_interval_ms
+                    }));
             if stale {
                 let elements = collect_card_elements(
                     ctx,
@@ -250,9 +251,10 @@ impl StageManagerUi {
             let stale = texture.last_native.is_none()
                 || texture.rendered_size != Some(slot)
                 || texture.rendered_scale != Some(output_scale)
-                || texture.rendered_at.is_none_or(|at| {
-                    at.elapsed().as_millis() as u64 >= self.tuning.texture_interval_ms
-                });
+                || (plan.refresh_textures
+                    && texture.rendered_at.is_none_or(|at| {
+                        at.elapsed().as_millis() as u64 >= self.tuning.texture_interval_ms
+                    }));
             if stale {
                 let elements = collect_card_elements(
                     ctx,

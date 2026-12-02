@@ -91,6 +91,9 @@ pub(crate) const CONTROLS_SETTINGS_GAP: f32 = 6.;
 /// status bar under the results without shrinking the scrollable body.
 pub(crate) const SPOTLIGHT_WIDTH: f32 = 886.;
 pub(crate) const SPOTLIGHT_HEIGHT: f32 = 668.;
+/// The shared application chooser keeps Spotlight's height but a narrower
+/// column, so a plain name list does not float in a wide empty sheet.
+pub(crate) const APP_CHOOSER_WIDTH: f32 = 620.;
 /// Keep the sheet's proportions when a small output clamps its width.
 const SPOTLIGHT_ASPECT: f32 = SPOTLIGHT_HEIGHT / SPOTLIGHT_WIDTH;
 /// The notification center is a little wider and taller than the original
@@ -973,26 +976,26 @@ pub(crate) fn placement(state: &ViewState, panel: &Panel, w: f32, h: f32) -> Pla
             return modal_popup(w, h, 8., top, width, height);
         }
         Panel::About => {
-            // A tall, narrow card like the reference About window; the height
-            // follows its width until a short output clamps it.
-            let width = 360f32.min(w - 24.);
+            // A tall card like the reference About window, roomy enough for
+            // the larger type it shares with the info and app chooser sheets.
+            let width = 420f32.min(w - 24.);
             let height = (width * 1.7).min(available);
             return modal_popup(w, h, (w - width) / 2., (h - height) / 2., width, height);
         }
-        Panel::OpenWith { apps, .. } => {
-            let width = 420f32.min(w - 24.);
-            let height = (96. + apps.len() as f32 * 42.)
-                .min(available)
-                .min(h * 0.8);
+        Panel::OpenWith { .. } => {
+            // The shared application chooser uses the launcher sheet's shape:
+            // a tall, centred list with the same radius and keyboard model.
+            let width = APP_CHOOSER_WIDTH.min(w - 32.).max(280.);
+            let height = SPOTLIGHT_HEIGHT.min(h - 48.).max(240.);
             return modal_popup(w, h, (w - width) / 2., (h - height) / 2., width, height);
         }
         Panel::Info { rows, .. } => {
             // A centered info card, sized by its rows and scrollable when a
-            // long metadata list would run past the output.
-            // Artwork (140) + close control + title + margins, then one row
-            // per fact; the card is tall enough that the body never scrolls.
-            let width = 440f32.min(w - 24.);
-            let height = (252. + rows.len() as f32 * 21.).min(available);
+            // long metadata list would run past the output. The bigger
+            // artwork and type need a wider column and a taller body than the
+            // old compact card.
+            let width = 560f32.min(w - 24.);
+            let height = (420. + rows.len() as f32 * 26.).min(available);
             return modal_popup(w, h, (w - width) / 2., (h - height) / 2., width, height);
         }
         Panel::Notifications => {
@@ -1183,9 +1186,9 @@ mod tests {
         let popup = about.popup.expect("the About card reports its popup");
         assert_eq!(
             popup.origin,
-            point(px((1440. - 360.) / 2.), px((900. - 612.) / 2.))
+            point(px((1440. - 420.) / 2.), px((900. - 714.) / 2.))
         );
-        assert_eq!(popup.size, size(px(360.), px(612.)));
+        assert_eq!(popup.size, size(px(420.), px(714.)));
     }
 
     #[gpui::test]

@@ -1021,31 +1021,25 @@ impl Host {
             }
             DesktopAction::OpenWith(path) => {
                 self.close_folder_overlay(cx);
-                // Build the chooser from the application catalog: the session
-                // portal's `ask` request never produces a visible dialog under
-                // this compositor, so the shell owns the chooser.
-                let mime = crate::mime::path_mime(&path);
-                let mut apps: Vec<OpenWithApp> = match mime {
-                    Some(mime) => self
-                        .catalog
-                        .apps()
-                        .iter()
-                        .filter(|app| crate::mime::app_supports_mime(app, &mime))
-                        .map(|app| OpenWithApp {
-                            name: app.name.clone(),
-                            desktop_file: app.desktop_file.clone(),
-                            icon: app.icon_path.clone(),
-                        })
-                        .collect(),
-                    None => Vec::new(),
-                };
-                apps.sort_by_key(|app| app.name.to_lowercase());
-                apps.dedup_by(|a, b| a.desktop_file == b.desktop_file);
+                // The flyout already lists applications that claim the file's
+                // type. "Other applications" therefore opens the full chooser:
+                // every installed entry, narrowed by the search field.
+                let apps = crate::mime::installed_apps(&self.catalog);
                 if apps.is_empty() {
                     let _ = self.backend.send(backend::Command::OpenPath(path));
                 } else {
                     self.open(Panel::OpenWith { path, apps }, cx);
                 }
+            }
+            DesktopAction::LaunchWith {
+                desktop_file,
+                path,
+            } => {
+                let _ = self.backend.send(backend::Command::LaunchDesktopWithPaths(
+                    desktop_file,
+                    vec![path],
+                ));
+                self.close_folder_overlay(cx);
             }
             DesktopAction::Preview(path) => {
                 let _ = self.backend.send(backend::Command::PreviewFile(path));
@@ -1066,6 +1060,17 @@ impl Host {
                     })
                     .detach();
                 }
+            }
+            DesktopAction::RefreshFolder(path) => {
+                // The Dock folder popup has its own scan. Give the desktop
+                // worker enough time to finish the copy or move first.
+                cx.spawn(async move |host, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(350))
+                        .await;
+                    let _ = host.update(cx, |host, cx| host.request_folder_scan(path, cx));
+                })
+                .detach();
             }
             DesktopAction::Reveal(path) => {
                 let target = if path.is_dir() {
@@ -1294,7 +1299,16 @@ impl Host {
                 }
             }
             backend::Event::Catalog(catalog) => {
-                self.catalog = Arc::new(catalog);
+                let catalog = Arc::new(catalog);
+                self.catalog = catalog.clone();
+                for output in self.outputs.values() {
+                    if let Some(desktop) = output.desktop {
+                        let catalog = catalog.clone();
+                        let _ = desktop.update(cx, |desktop, _, cx| {
+                            desktop.set_catalog(catalog, cx)
+                        });
+                    }
+                }
                 self.targets();
             }
             backend::Event::Command(command) => match command.as_str() {
@@ -3450,6 +3464,7 @@ impl Host {
             } else {
                 let environment = self.environment.clone();
                 let actions = self.desktop_actions.clone();
+                let catalog = self.catalog.clone();
                 let output = name.clone();
                 let appearance = self.prefs.surface_appearance();
                 cx.open_window(
@@ -3470,6 +3485,7 @@ impl Host {
                                 output,
                                 environment,
                                 actions,
+                                catalog,
                                 false,
                                 appearance,
                                 cx,

@@ -1675,7 +1675,7 @@ impl Render for SettingsApp {
                         .id(SharedString::from(format!("edit-app-{index}")))
                         .debug_selector(move || format!("edit-app-{index}"))
                         .h(px(38.))
-                        .px(px(12.))
+                        .px(px(10.))
                         .rounded(px(8.))
                         .flex()
                         .items_center()
@@ -1711,7 +1711,7 @@ impl Render for SettingsApp {
                 .id("edit-app-default")
                 .debug_selector(|| "edit-app-default".into())
                 .h(px(38.))
-                .px(px(12.))
+                .px(px(10.))
                 .rounded(px(8.))
                 .flex()
                 .items_center()
@@ -1733,6 +1733,7 @@ impl Render for SettingsApp {
                     });
                 });
             let cancel = entity.clone();
+            let close = entity.clone();
             div()
                     .id("edit-chooser-backdrop")
                     .absolute()
@@ -1749,7 +1750,7 @@ impl Render for SettingsApp {
                             .id("edit-chooser-card")
                             .debug_selector(|| "edit-chooser-card".into())
                             .w(px(440.))
-                            .rounded(px(18.))
+                            .rounded(px(16.))
                             .border_1()
                             .border_color(p.control_border)
                             .bg(p.control)
@@ -1759,25 +1760,107 @@ impl Render for SettingsApp {
                                 blur_radius: px(28.),
                                 spread_radius: px(0.),
                             }])
-                            .p(px(18.))
+                            .p(px(14.))
                             .flex()
                             .flex_col()
                             .gap(px(6.))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .child(widgets::label(
-                                "打开方式",
-                                16.,
-                                FontWeight::SEMIBOLD,
-                                p.text,
-                                cx,
-                            ))
-                            .child(widgets::label(
-                                short_path(&path.display().to_string()),
-                                11.,
-                                FontWeight::NORMAL,
-                                p.muted,
-                                cx,
-                            ))
+                            .child(
+                                div()
+                                    .id("edit-chooser-title-bar")
+                                    .debug_selector(|| "edit-chooser-title-bar".into())
+                                    .relative()
+                                    .w_full()
+                                    .h(px(28.))
+                                    .child(
+                                        div()
+                                            .id("edit-chooser-close")
+                                            .debug_selector(|| "edit-chooser-close".into())
+                                            .absolute()
+                                            // Its centre sits on the same diagonal
+                                            // as the top-left rounded corner; the
+                                            // trailing link button mirrors this on
+                                            // the top-right corner.
+                                            .left(px(7.))
+                                            .top(px(7.))
+                                            .size(px(16.))
+                                            .rounded_full()
+                                            .bg(rgb(0xff5f57))
+                                            .cursor_pointer()
+                                            .on_click(move |_, _, cx| {
+                                                close.update(cx, |this, cx| {
+                                                    this.close_edit_chooser(cx)
+                                                })
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("edit-chooser-title")
+                                            .debug_selector(|| "edit-chooser-title".into())
+                                            .absolute()
+                                            .left(px(0.))
+                                            .right(px(0.))
+                                            .top(px(5.))
+                                            .flex()
+                                            .justify_center()
+                                            .child(widgets::label(
+                                                "选择应用打开",
+                                                13.,
+                                                FontWeight::SEMIBOLD,
+                                                p.text,
+                                                cx,
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("edit-chooser-link")
+                                            .debug_selector(|| "edit-chooser-link".into())
+                                            .absolute()
+                                            // The card's 16px corner arc ends one
+                                            // pixel outside the 14px padded content
+                                            // box (the border contributes the rest).
+                                            // Starting the circle exactly there keeps
+                                            // its edge parallel to the rounded edge
+                                            // instead of intruding into the corner.
+                                            .right(px(1.))
+                                            .top(px(1.))
+                                            .size(px(28.))
+                                            .rounded_full()
+                                            .bg(rgba(0x00000022))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(
+                                                match crate::icons::symbolic(
+                                                    "external-link",
+                                                    14.,
+                                                    p.text,
+                                                ) {
+                                                    Some(image) => img(image)
+                                                        .size(px(14.))
+                                                        .object_fit(ObjectFit::Contain)
+                                                        .into_any_element(),
+                                                    None => div()
+                                                        .size(px(14.))
+                                                        .into_any_element(),
+                                                },
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("edit-chooser-path")
+                                    .debug_selector(|| "edit-chooser-path".into())
+                                    .w_full()
+                                    .text_center()
+                                    .child(widgets::label(
+                                        short_path(&path.display().to_string()),
+                                        11.,
+                                        FontWeight::NORMAL,
+                                        p.muted,
+                                        cx,
+                                    )),
+                            )
                             .children(rows)
                             .child(default_row)
                             .child(
@@ -9434,5 +9517,64 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[gpui::test]
+    fn edit_chooser_title_buttons_share_the_corner_diagonals(cx: &mut TestAppContext) {
+        let root = tempfile::tempdir().unwrap();
+        let environment = environment(root.path());
+        let (app, visual) = cx.add_window_view(|_window, cx| {
+            let mut app = SettingsApp::with_environment(
+                cx,
+                environment.clone(),
+                ShellBridge::at("/nonexistent/clarion-shell.sock".into()),
+            );
+            app.edit_chooser = Some(EditChooser {
+                path: root.path().join("notes.txt"),
+                apps: vec![EditorApp {
+                    name: "Editor".into(),
+                    exec: std::path::PathBuf::from("/bin/true"),
+                }],
+            });
+            app
+        });
+        visual.run_until_parked();
+        let card = visual
+            .debug_bounds("edit-chooser-card")
+            .expect("the chooser card is painted");
+        let close = visual
+            .debug_bounds("edit-chooser-close")
+            .expect("the close control is painted");
+        let link = visual
+            .debug_bounds("edit-chooser-link")
+            .expect("the circular link button is painted");
+        let title = visual
+            .debug_bounds("edit-chooser-title")
+            .expect("the chooser title is painted");
+        // Both buttons sit on the 45° centreline of their rounded corner: the
+        // horizontal and vertical distances from each outer corner match.
+        let close_x = f32::from(close.center().x - card.left());
+        let close_y = f32::from(close.center().y - card.top());
+        assert!(
+            (close_x - close_y).abs() <= 1.,
+            "the close control follows the top-left corner diagonal: {close:?} vs {card:?}"
+        );
+        let link_x = f32::from(card.right() - link.center().x);
+        let link_y = f32::from(link.center().y - card.top());
+        assert!(
+            (link_x - link_y).abs() <= 1.,
+            "the link button follows the top-right corner diagonal: {link:?} vs {card:?}"
+        );
+        assert!(
+            (close_y - link_y).abs() <= 1.,
+            "both title buttons share one horizontal centreline: {close:?} vs {link:?}"
+        );
+        assert!(
+            (f32::from(title.center().y - card.top()) - close_y).abs() <= 1.,
+            "the title shares the buttons' centreline: {title:?} vs {close:?}"
+        );
+        assert!((f32::from(close.size.width) - 16.).abs() <= 0.5);
+        assert!((f32::from(link.size.width) - 28.).abs() <= 0.5);
+        let _ = app;
     }
 }

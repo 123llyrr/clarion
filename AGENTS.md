@@ -83,6 +83,19 @@ sha256sum ~/.local/lib/clarion-shell/current/bin/clarion-shell
   CPU、内存、系统、内核、磁盘由 `system_info` 在 system worker 启动时读取一次，挂在
   `SystemSnapshot.facts` 上随心跳进入 `ViewState.system`。
 - `clarion-shell/src/desktop.rs`：桌面图标网格、右键菜单、重命名/新建/移入废纸篓、壁纸。
+  右键菜单支持复制/剪切/粘贴（Shell 内部文件剪贴板，`super-c/x/v`）；动作行带前缀图标，
+  图标列始终预留以保证文字对齐，快捷键提示右对齐；菜单内容四周使用相同内边距。同一套菜单
+  也用于 Dock 固定目录弹窗里的条目（`entry_contents`），复制/剪切可作用于桌面目录外的
+  路径；粘贴目标是文件夹或文件所在目录，完成后延迟刷新 Dock 文件夹扫描。
+  「打开方式」在文件有匹配应用时是二级菜单（同一个全屏 overlay 内向右/向左展开，磨砂区域
+  随两张卡片一起上报），直接列出 catalog 里声明了该 MIME 的应用并可直接启动；末尾的
+  「其他应用…」打开公用应用选择器（`view/app_chooser.rs`），高度/圆角沿用 Spotlight、
+  宽度收窄（`APP_CHOOSER_WIDTH`），列表独立滚动，键盘模型与 Spotlight 相同
+  （↑/↓、Ctrl-J/K、Ctrl-N/P、Enter），列出**全部已安装应用**；原文件名位置改为低调的
+  可搜索输入框（`ShellView.query` 按应用名过滤，无结果时显示提示）。没有匹配应用时该行
+  仍是直接打开这个选择器的普通命令。
+  选择器标题栏的左右按钮中心都落在对应外圆角的 45° 对角线上，并共享同一条水平中心线；
+  设置应用的“选择应用打开”标题栏遵循同一规则。
   图标可拖动重排（多选整组拖动），顺序存在 `~/.config/clarion/desktop-positions.json`，
   右键「自动整理」恢复默认排序；拖到文件夹上会移入该文件夹。文件拖拽走原生 DnD：
   可拖到其它应用，从外部拖入则复制到桌面或指针下的文件夹。桌面位置文件刻意不在
@@ -157,6 +170,11 @@ sha256sum ~/.local/lib/clarion-shell/current/bin/clarion-shell
 ## Shell 设计约束
 
 - 透明度统一走 `SurfaceAppearance`；**文字 alpha 恒为 1.0**，只对背景做透明。
+- 弹窗红色关闭钮统一用 `view::POPUP_CLOSE_SIZE`（16px）；应用选择器的搜索框用完全圆角胶囊。
+- 控制中心与 Spotlight 共用半透明 2px 边线（`p.fg.opacity(0.09)`）；顶部的设置胶囊
+  用更实的 `p.fg.opacity(0.30)` 边线，图标 17、文字 13，中间留 `scaled(13)`（约一个字）。
+- 应用选择器、显示简介、关于本机共用 `SPOTLIGHT_RADIUS`（31px）的外圆角；简介卡片
+  560px 宽、200px 文件图标和 22px 文件名，关于本机 420px 宽，正文/规格统一 14px。
 - 磨砂只覆盖「名称标签板」本身（不含图标、层叠图标、reveal 圆钮），形状等于标签板
   自身的旋转圆角矩形。磨砂是合成器的二值区域，不能随透明度淡出，因此淡出前必须先
   撤销区域（扇形收回时 `fan_opacity > 0.15` 才上报）。
@@ -186,6 +204,8 @@ sha256sum ~/.local/lib/clarion-shell/current/bin/clarion-shell
 接受输入。台前调度和 tiling 下被隐藏的窗口不在屏幕上，所以它们原来的矩形**不能**拦截
 桌面输入；输入命中（`contents_under`）只问策略，不再加台前调度专用分支。新增排布方式时
 扩展 `Arrangement` 和这些策略方法，不要散落 `options.overview.stage_manager.on` 判断。
+台前调度 rail 的槽位高度必须把 shear 投影额外高度计入（`rail::projected_extra`），否则
+宽窗口的卡片会重叠成一条；普通卡片按屏幕 y 排序绘制，滚动/展开动画期间冻结周期纹理刷新。
 
 ## 依赖注意事项
 
@@ -266,6 +286,9 @@ P1c（剪贴板模式）、P2（持久化/目录/排序）、P3（文件 walker�
   立即重载；鼠标主题同时写入 Clarion 配置。下拉菜单最多 200px 宽、按内容收缩、长列表
   可滚动，左侧固定勾选列。设置应用通过 `set-wallpaper <json>` 命令让 Shell 应用历史壁纸；
   目录选择走 GPUI 的 `prompt_for_paths`。
+- 打开编辑配置文件的应用弹窗与桌面 Open With/Info 弹窗共用内边距（约 14px）和标题栏
+  风格：左侧红色关闭钮 + 右对齐的“打开方式”胶囊（略深、低透明度背景）同一行，
+  文件名/路径居中；应用列表可滚动选择。
 - 已迁移：关于本机（原概览）、外观、程序坞、菜单栏、辅助功能、窗口与动效、窗口布局、
   键盘、输入设备（触控板/鼠标/指点杆的高级项）、调度中心、显示器（分辨率/刷新率/缩放/
   方向/HDR/VRR/色深，走 15 秒输出预览确认）、电源与锁屏（idle 空闲/熄屏/锁定）、

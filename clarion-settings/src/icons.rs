@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use gpui::prelude::*;
-use gpui::{img, px, AnyElement, Image, ImageFormat, IntoElement};
+use gpui::{img, px, AnyElement, Hsla, Image, ImageFormat, IntoElement};
 
 /// Rasterize at the physical size the sidebar actually paints. Downscaling a
 /// large texture in GPUI's atlases is bilinear and has no mipmaps, so a 256 px
@@ -43,6 +43,7 @@ fn svg(name: &str) -> Option<&'static [u8]> {
         "power" => include_bytes!("../assets/icons/power.svg"),
         "keyboard" => include_bytes!("../assets/icons/keyboard.svg"),
         "system" => include_bytes!("../assets/icons/system.svg"),
+        "external-link" => include_bytes!("../assets/icons/external-link.svg"),
         // The bundled file is named `track.svg`; keep the pane's public name.
         "trackpad" | "track" => include_bytes!("../assets/icons/track.svg"),
         _ => return None,
@@ -85,6 +86,35 @@ pub fn image(name: &'static str, pixels: u32) -> Option<Arc<Image>> {
     image
 }
 
+/// A monochrome Lucide-style action mark, tinted with the current theme ink.
+/// `currentColor` is replaced before resvg sees the SVG, so the same asset
+/// works in both light and dark themes.
+pub fn symbolic(name: &'static str, size: f32, color: Hsla) -> Option<Arc<Image>> {
+    type Cache = HashMap<(&'static str, u32, u32), Option<Arc<Image>>>;
+    static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
+    let pixels = raster_size(size, 2.);
+    let rgba = color.to_rgb();
+    let key = (name, pixels, u32::from(rgba));
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(cached) = cache.lock().unwrap().get(&key) {
+        return cached.clone();
+    }
+    let image = (|| {
+        let source = std::str::from_utf8(svg(name)?).ok()?;
+        let hex = format!(
+            "#{:02x}{:02x}{:02x}",
+            (rgba.r.clamp(0., 1.) * 255.).round() as u8,
+            (rgba.g.clamp(0., 1.) * 255.).round() as u8,
+            (rgba.b.clamp(0., 1.) * 255.).round() as u8,
+        );
+        let source = source.replace("currentColor", &hex);
+        let png = render_svg(source.as_bytes(), pixels)?;
+        Some(Arc::new(Image::from_bytes(ImageFormat::Png, png)))
+    })();
+    cache.lock().unwrap().insert(key, image.clone());
+    image
+}
+
 pub fn element(name: &'static str, size: f32, scale_factor: f32) -> AnyElement {
     match image(name, raster_size(size, scale_factor)) {
         Some(image) => img(image).size(px(size)).object_fit(gpui::ObjectFit::Contain).into_any_element(),
@@ -116,6 +146,7 @@ mod tests {
             "keyboard",
             "trackpad",
             "system",
+            "external-link",
         ] {
             let png = svg(name)
                 .and_then(|bytes| render_svg(bytes, 60))

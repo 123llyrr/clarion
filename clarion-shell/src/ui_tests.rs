@@ -549,9 +549,24 @@ fn the_about_row_opens_the_machine_card(cx: &mut TestAppContext) {
     let card = cx.update(|cx| testing::popup(&host, cx));
     let mut about = VisualTestContext::from_window(card.into(), cx);
     about.run_until_parked();
-    assert!(about.debug_bounds("about-card").is_some());
+    let about_card = about
+        .debug_bounds("about-card")
+        .expect("the About card is painted");
     assert!(about.debug_bounds("about-title").is_some());
-    assert!(about.debug_bounds("about-close").is_some());
+    let about_close = about
+        .debug_bounds("about-close")
+        .expect("the About close control is painted");
+    assert!(
+        (f32::from(about_close.size.width) - crate::view::POPUP_CLOSE_SIZE).abs() <= 0.5,
+        "the About close control matches the traffic light: {about_close:?}"
+    );
+    assert!(
+        (f32::from(about_close.center().x - about_card.left())
+            - f32::from(about_close.center().y - about_card.top()))
+        .abs()
+            <= 1.,
+        "the About close control sits on the corner diagonal: {about_close:?} vs {about_card:?}"
+    );
     assert!(about.debug_bounds("about-more").is_some());
     for row in [
         "about-row-cpu",
@@ -4406,4 +4421,236 @@ fn a_thumbnail_frame_replaces_the_card_placeholder(cx: &mut TestAppContext) {
         "the decoded thumbnail is painted in the card"
     );
     assert!(visual.debug_bounds("dock-card-placeholder-1").is_none());
+}
+
+#[gpui::test]
+fn open_with_and_info_cards_inset_their_content(cx: &mut TestAppContext) {
+    let path = std::path::PathBuf::from(
+        "/home/示例目录/一个非常非常长的文件名用于测试换行显示.txt",
+    );
+    let apps = vec![
+        crate::app::OpenWithApp {
+            name: "Alpha".into(),
+            desktop_file: std::path::PathBuf::from("/tmp/alpha.desktop"),
+            icon: None,
+        },
+        crate::app::OpenWithApp {
+            name: "Beta".into(),
+            desktop_file: std::path::PathBuf::from("/tmp/beta.desktop"),
+            icon: None,
+        },
+    ];
+    let (_fixture, _host, _view, mut visual, _window) = panel(
+        cx,
+        Panel::OpenWith {
+            path: path.clone(),
+            apps,
+        },
+    );
+    let card = visual
+        .debug_bounds("open-with-card")
+        .expect("the Open With card is painted");
+    assert!(
+        (f32::from(card.size.width) - crate::app::panels::APP_CHOOSER_WIDTH).abs() <= 2.
+            && (f32::from(card.size.height) - crate::app::panels::SPOTLIGHT_HEIGHT).abs() <= 2.,
+        "the shared chooser is a narrow Spotlight-height sheet: {card:?}"
+    );
+    let close = visual
+        .debug_bounds("open-with-close")
+        .expect("the Open With close control is painted");
+    let title = visual
+        .debug_bounds("open-with-title")
+        .expect("the Open With title is painted");
+    let link = visual
+        .debug_bounds("open-with-link")
+        .expect("the external-link title mark is painted");
+    assert!(
+        (f32::from(close.size.width) - crate::view::POPUP_CLOSE_SIZE).abs() <= 0.5,
+        "the close control matches the settings traffic light: {close:?}"
+    );
+    let close_x = f32::from(close.center().x - card.left());
+    let close_y = f32::from(close.center().y - card.top());
+    let link_x = f32::from(card.right() - link.center().x);
+    let link_y = f32::from(link.center().y - card.top());
+    assert!(
+        (close_x - close_y).abs() <= 1. && (link_x - link_y).abs() <= 1.,
+        "both title buttons sit on their corner diagonals: {close:?} {link:?} vs {card:?}"
+    );
+    let title_y = f32::from(title.center().y - card.top());
+    assert!(
+        (close_y - link_y).abs() <= 1. && (title_y - close_y).abs() <= 1.,
+        "the buttons and title share one centreline: {close:?} {link:?} {title:?}"
+    );
+    let search = visual
+        .debug_bounds("open-with-search")
+        .expect("the application search field is painted");
+    assert!(
+        (f32::from(search.origin.x) - f32::from(card.origin.x) - 24.).abs() <= 1.
+            && (f32::from(search.right()) - (f32::from(card.right()) - 24.)).abs() <= 1.,
+        "the search capsule spans the padded content width: {search:?} vs {card:?}"
+    );
+    assert!(
+        f32::from(search.size.height) >= 40.,
+        "the search capsule keeps a usable field height: {search:?}"
+    );
+    let list = visual
+        .debug_bounds("open-with-list")
+        .expect("the application list is painted");
+    assert!(
+        (f32::from(list.origin.x) - f32::from(card.origin.x) - 24.).abs() <= 1.,
+        "the application list is inset from the rounded edge: {list:?} vs {card:?}"
+    );
+    assert!(
+        visual
+            .debug_bounds("open-with-/tmp/alpha.desktop")
+            .is_some(),
+        "each application row is selectable"
+    );
+
+    let rows = vec![("位置".to_string(), "/home/示例目录".to_string())];
+    let (_fixture, _host, _view, mut visual, _window) = panel(
+        cx,
+        Panel::Info {
+            path: Some(path),
+            title: "示例文件".into(),
+            rows,
+        },
+    );
+    let info_card = visual
+        .debug_bounds("info-card")
+        .expect("the Info card is painted");
+    let info_close = visual
+        .debug_bounds("info-close")
+        .expect("the Info close control is painted");
+    assert!(
+        (f32::from(info_close.origin.x) - f32::from(info_card.origin.x) - 20.).abs() <= 1.,
+        "the Info close control clears the 31px corner: {info_close:?} vs {info_card:?}"
+    );
+    assert!(
+        (f32::from(info_close.center().x - info_card.left())
+            - f32::from(info_close.center().y - info_card.top()))
+        .abs()
+            <= 1.,
+        "the Info close control sits on the corner diagonal: {info_close:?} vs {info_card:?}"
+    );
+}
+
+#[gpui::test]
+fn the_app_chooser_list_scrolls(cx: &mut TestAppContext) {
+    let path = std::path::PathBuf::from("/home/示例目录/报告.txt");
+    let apps = (0..40)
+        .map(|index| crate::app::OpenWithApp {
+            name: format!("Application {index:02}"),
+            desktop_file: std::path::PathBuf::from(format!("/tmp/app-{index}.desktop")),
+            icon: None,
+        })
+        .collect();
+    let (_fixture, _host, view, mut visual, _window) = panel(
+        cx,
+        Panel::OpenWith {
+            path,
+            apps,
+        },
+    );
+    let list = visual
+        .debug_bounds("open-with-list")
+        .expect("the chooser list is painted");
+    let before = f32::from(view.read_with(&visual, |view, _| view.scroll.offset().y));
+    visual.simulate_event(gpui::ScrollWheelEvent {
+        position: list.center(),
+        delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-320.))),
+        ..Default::default()
+    });
+    visual.run_until_parked();
+    let after = f32::from(view.read_with(&visual, |view, _| view.scroll.offset().y));
+    assert!(
+        after < before,
+        "the application list scrolls instead of clipping: {before} -> {after}"
+    );
+}
+
+#[gpui::test]
+fn the_open_with_chooser_searches_every_installed_app(cx: &mut TestAppContext) {
+    let path = std::path::PathBuf::from("/home/示例目录/报告.txt");
+    let apps = ["Alpha", "Beta", "Gamma"]
+        .into_iter()
+        .map(|name| crate::app::OpenWithApp {
+            name: name.into(),
+            desktop_file: std::path::PathBuf::from(format!("/tmp/{name}.desktop")),
+            icon: None,
+        })
+        .collect();
+    let (_fixture, host, view, mut visual, _window) = panel(
+        cx,
+        Panel::OpenWith {
+            path: path.clone(),
+            apps,
+        },
+    );
+    for (name, selector) in [
+        ("Alpha", "open-with-/tmp/Alpha.desktop"),
+        ("Beta", "open-with-/tmp/Beta.desktop"),
+        ("Gamma", "open-with-/tmp/Gamma.desktop"),
+    ] {
+        assert!(
+            visual.debug_bounds(selector).is_some(),
+            "{name} is listed before the search narrows the catalog"
+        );
+    }
+    // The sheet uses Spotlight's key bindings: arrows and the Ctrl-J/K,
+    // Ctrl-N/P aliases move the selected row.
+    for (keys, expected) in [
+        ("down", 1),
+        ("up", 0),
+        ("ctrl-j", 1),
+        ("ctrl-k", 0),
+        ("ctrl-n", 1),
+        ("ctrl-p", 0),
+    ] {
+        visual.simulate_keystrokes(keys);
+        visual.run_until_parked();
+        assert_eq!(
+            view.read_with(&visual, |view, _| view.selection),
+            expected,
+            "{keys} moves the chooser selection"
+        );
+    }
+    visual.simulate_input("bet");
+    visual.run_until_parked();
+    assert_eq!(
+        view.read_with(&visual, |view, _| view.query.clone()),
+        "bet"
+    );
+    assert!(
+        visual
+            .debug_bounds("open-with-/tmp/Beta.desktop")
+            .is_some(),
+        "the matching application stays visible"
+    );
+    for (name, selector) in [
+        ("Alpha", "open-with-/tmp/Alpha.desktop"),
+        ("Gamma", "open-with-/tmp/Gamma.desktop"),
+    ] {
+        assert!(
+            visual.debug_bounds(selector).is_none(),
+            "{name} is filtered out by the search"
+        );
+    }
+
+    visual.simulate_keystrokes("ctrl-a backspace");
+    visual.simulate_input("nothing-matches");
+    visual.run_until_parked();
+    assert!(
+        visual.debug_bounds("open-with-empty").is_some(),
+        "the chooser explains an empty search instead of showing a blank list"
+    );
+
+    visual.simulate_keystrokes("ctrl-a backspace");
+    visual.run_until_parked();
+    visual.simulate_keystrokes("enter");
+    visual.run_until_parked();
+    assert!(
+        host.read_with(&visual, |host, _| host.panel.is_none()),
+        "Enter launches the selected application and closes the chooser"
+    );
 }

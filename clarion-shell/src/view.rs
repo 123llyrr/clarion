@@ -21,6 +21,7 @@ use std::{
 };
 
 mod about;
+mod app_chooser;
 mod dock_folder;
 mod macos_controls;
 pub(crate) mod macos_dock;
@@ -31,6 +32,10 @@ mod polkit;
 mod power;
 mod spotlight;
 mod system_menu;
+
+/// The red close control shared by the shell's modal cards. It matches the
+/// settings app's traffic-light dot instead of the older, smaller 12px mark.
+pub(crate) const POPUP_CLOSE_SIZE: f32 = 16.;
 pub(crate) use spotlight::SpotlightMenuSnapshot;
 
 actions!(
@@ -669,6 +674,7 @@ impl ShellView {
     ) -> Self {
         let launchpad = state.panel == Some(Panel::Apps);
         let palette = state.panel == Some(Panel::Spotlight);
+        let open_with = matches!(state.panel, Some(Panel::OpenWith { .. }));
         let input = cx.new(|cx| {
             if palette {
                 // The palette's search line doubles as its title: boxless,
@@ -678,13 +684,15 @@ impl ShellView {
                     .with_placeholder("搜索应用，或输入 / 执行命令")
                     .with_bare(state.dark())
             } else {
-                let dark_input = launchpad || state.dark();
+                let dark_input = launchpad || open_with || state.dark();
                 let mut input = TextInput::new(cx).with_placeholder(if launchpad {
                     "搜索应用"
+                } else if open_with {
+                    "搜索任意应用"
                 } else {
                     "搜索最近内容"
                 });
-                input = if launchpad {
+                input = if launchpad || open_with {
                     input.with_capsule(dark_input)
                 } else {
                     input.with_compact(dark_input)
@@ -1094,10 +1102,13 @@ impl ShellView {
         .detach();
     }
     pub fn focus(&self, window: &mut Window, cx: &App) {
-        let palette_field = matches!(
+        let palette_field = (matches!(
             self.state.panel,
             Some(Panel::Apps | Panel::Spotlight | Panel::Recent)
-        ) && !matches!(self.kind, Surface::LauncherMenu | Surface::SpotlightMenu | Surface::Auth);
+        ) && !matches!(
+            self.kind,
+            Surface::LauncherMenu | Surface::SpotlightMenu | Surface::Auth
+        )) || matches!(self.state.panel, Some(Panel::OpenWith { .. }));
         if palette_field || matches!(self.kind, Surface::Auth) {
             window.focus(&self.input.focus_handle(cx));
         } else {
@@ -3281,7 +3292,13 @@ impl ShellView {
         }
         // The launcher sheet reads larger than the small menus, so it carries
         // a bigger radius; the rest keep their proven values.
-        let popup_radius = if panel == Panel::Spotlight {
+        let popup_radius = if matches!(
+            panel,
+            Panel::Spotlight
+                | Panel::OpenWith { .. }
+                | Panel::About
+                | Panel::Info { .. }
+        ) {
             crate::app::panels::SPOTLIGHT_RADIUS
         } else if panel == Panel::Controls || panel == Panel::Battery {
             crate::app::panels::CONTROLS_RADIUS
@@ -3370,7 +3387,7 @@ impl ShellView {
             Panel::System => self.system_menu(host, p),
             Panel::About => self.about_card(host, p),
             Panel::Info { path, title, rows } => self.info_card(path.as_deref(), title, rows, p),
-            Panel::OpenWith { path, apps } => self.open_with_card(path, apps, p),
+            Panel::OpenWith { path, apps } => self.app_chooser_card(path, apps, p),
             Panel::Dock(id) => self.dock_menu(
                 host,
                 id,
@@ -3521,9 +3538,14 @@ impl ShellView {
             if arrow.is_none() {
                 // The battery sheet is a fixed, compact card stack: its height
                 // is derived from the rows, so it must not sprout a scrollbar
-                // over a point of rounding. Other bar dashboards keep the inner
-                // scroll so a long list clips instead of growing the window.
-                if panel == Panel::Battery {
+                // over a point of rounding. The application chooser owns its
+                // own list scroll (sharing this handle with an outer scroll
+                // would make the inner list refuse to move); other bar
+                // dashboards keep the inner scroll so a long list clips
+                // instead of growing the window.
+                if panel == Panel::Battery
+                    || matches!(panel, Panel::OpenWith { .. })
+                {
                     body = body.child(content);
                 } else {
                     let mut scroll = div()
@@ -4183,15 +4205,16 @@ impl Render for ShellView {
                     // region lets the blur poke past the rounded corners. The
                     // launcher sheet keeps its resting radius while it springs
                     // into place, so the mask uses the same value.
-                    let resting_radius = if matches!(panel, Panel::Spotlight) {
+                    let resting_radius = if matches!(
+                        panel,
+                        Panel::Spotlight
+                            | Panel::OpenWith { .. }
+                            | Panel::About
+                            | Panel::Info { .. }
+                    ) {
                         crate::app::panels::SPOTLIGHT_RADIUS
                     } else if matches!(panel, Panel::Controls | Panel::Battery) {
                         crate::app::panels::CONTROLS_RADIUS
-                    } else if matches!(
-                        panel,
-                        Panel::About | Panel::Info { .. } | Panel::OpenWith { .. }
-                    ) {
-                        16.
                     } else {
                         POPUP_RADIUS
                     };
@@ -4319,9 +4342,19 @@ impl Render for ShellView {
                 }
                 if matches!(
                     this.state.panel,
-                    Some(Panel::About) | Some(Panel::Info { .. }) | Some(Panel::OpenWith { .. })
+                    Some(Panel::About) | Some(Panel::Info { .. })
                 ) {
                     // These cards close through their own control only.
+                    return;
+                }
+                if matches!(this.state.panel, Some(Panel::OpenWith { .. })) {
+                    // The app chooser behaves like Spotlight: the first Escape
+                    // clears the search, the next one closes the sheet.
+                    if this.query.is_empty() {
+                        this.invoke(Action::Close, cx);
+                    } else {
+                        this.palette_set_query(String::new(), cx);
+                    }
                     return;
                 }
                 if matches!(this.kind, Surface::Auth) {
@@ -4374,6 +4407,10 @@ impl Render for ShellView {
                 }
                 if matches!(this.kind, Surface::Auth) {
                     this.auth_submit(cx);
+                    return;
+                }
+                if matches!(this.state.panel, Some(Panel::OpenWith { .. })) {
+                    this.app_chooser_activate(cx);
                     return;
                 }
                 if this.state.panel == Some(Panel::Spotlight) {
@@ -4551,6 +4588,8 @@ impl Render for ShellView {
                     if this.state.panel == Some(Panel::Spotlight) {
                         this.palette_note_slash_navigation();
                         this.palette_selection_into_view(&this.state);
+                    } else if matches!(this.state.panel, Some(Panel::OpenWith { .. })) {
+                        this.app_chooser_selection_into_view();
                     }
                     cx.notify();
                 }
@@ -4570,6 +4609,7 @@ impl Render for ShellView {
                     }
                     let count = match this.state.panel {
                         Some(Panel::Spotlight) => this.palette_row_count(&this.state),
+                        Some(Panel::OpenWith { .. }) => this.app_chooser_visible().len(),
                         _ => this.state.catalog.search(&this.query).len(),
                     };
                     let before = this.selection;
@@ -4578,6 +4618,8 @@ impl Render for ShellView {
                     if this.state.panel == Some(Panel::Spotlight) {
                         this.palette_note_slash_navigation();
                         this.palette_selection_into_view(&this.state);
+                    } else if matches!(this.state.panel, Some(Panel::OpenWith { .. })) {
+                        this.app_chooser_selection_into_view();
                     }
                     cx.notify();
                 }
@@ -4732,7 +4774,9 @@ fn control_center_shape(width: f32, height: f32, p: Palette) -> AnyElement {
             if let Ok(path) = fill.build() {
                 window.paint_path(path, p.panel);
             }
-            let mut stroke = PathBuilder::stroke(px(1.));
+            // Match Spotlight's translucent 2px rim instead of the older
+            // hairline, so the sheet and its floating tab share one outline.
+            let mut stroke = PathBuilder::stroke(px(2.));
             append_control_center_path(
                 &mut stroke,
                 origin,
@@ -4742,7 +4786,7 @@ fn control_center_shape(width: f32, height: f32, p: Palette) -> AnyElement {
                 CONTROLS_SETTINGS_HEIGHT,
             );
             if let Ok(path) = stroke.build() {
-                window.paint_path(path, p.rim);
+                window.paint_path(path, p.fg.opacity(0.09));
             }
         },
     )

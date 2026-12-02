@@ -32,6 +32,7 @@ gradients instead of being tinted like GPUI's monochrome `svg()` elements:
 | `track.svg` | 触控板（文件名为 `track.svg`） |
 | `system.svg` | 系统 |
 | `search.svg` | 侧栏搜索图标（GPUI 单色路径） |
+| `external-link.svg` | 打开方式标题栏的外部链接图标（Lucide `external-link`，ISC 许可；与 Shell 图标集同一上游版本） |
 
 These are project artwork supplied for Clarion, not files extracted from a
 macOS installation. `resources/licenses/removed-apple-assets.sha256` documents

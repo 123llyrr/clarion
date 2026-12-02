@@ -380,15 +380,15 @@ impl ShellView {
         let close_host = self.host.clone();
         let mut lights = div()
             .absolute()
-            .left(px(15.))
-            .top(px(18.))
+            .left(px(16.))
+            .top(px(16.))
             .flex()
             .gap(px(8.));
         lights = lights.child(
             div()
                 .id("preferences-close")
                 .debug_selector(|| "preferences-close".into())
-                .size(px(12.))
+                .size(px(super::POPUP_CLOSE_SIZE))
                 .rounded_full()
                 .bg(rgb(0xff5f57))
                 .border_1()
@@ -402,7 +402,7 @@ impl ShellView {
         lights = lights.child(
             div()
                 .id("preferences-minimize")
-                .size(px(12.))
+                .size(px(super::POPUP_CLOSE_SIZE))
                 .rounded_full()
                 .bg(rgb(0xfebc2e))
                 .border_1()
@@ -412,7 +412,7 @@ impl ShellView {
                 .on_click(|_, window, _| window.minimize_window()),
         );
         // This fixed-size preferences window has no zoom action.
-        lights = lights.child(div().size(px(12.)).rounded_full().bg(rgb(if dark {
+        lights = lights.child(div().size(px(super::POPUP_CLOSE_SIZE)).rounded_full().bg(rgb(if dark {
             0x626267
         } else {
             0xc8c8cb

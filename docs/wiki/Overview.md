@@ -73,7 +73,12 @@ remaining thumbnails toward the new centre. The rail stays open for a few
 seconds after the pointer leaves, including when the pointer moves to another
 display, so it does not vanish while you are working elsewhere. The desktop
 visible around the staged window stays interactive: files and folders can be
-selected, dragged and right-clicked normally.
+selected, dragged and right-clicked normally. The desktop context menu also
+copies, cuts and pastes files (⌘C/⌘X/⌘V) inside the desktop, and “Open With”
+opens a flyout listing the applications that claim the file's type; “Other
+Applications…” opens a Spotlight-height app chooser with the same search and
+keyboard controls, listing every installed application in a narrower,
+scrollable sheet.
 
 Window geometry, tiling layout, input coordinates and the wallpaper are never
 changed; no window is minimized, so the Dock stays clean. The overview, Expo and

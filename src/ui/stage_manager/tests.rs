@@ -15,6 +15,16 @@ fn size(w: f64, h: f64) -> Size<f64, Logical> {
     Size::from((w, h))
 }
 
+/// The visible bounds of the sheared card mesh, not its layout slot.
+fn visual_bounds(rect: Rectangle<f64, Logical>, tuning: &StageRailTuning) -> (f64, f64) {
+    let extra = rect.size.w * tuning.resting_angle.sin().abs() * tuning.shear;
+    if tuning.resting_angle.sin() < 0. {
+        (rect.loc.y - extra, rect.loc.y + rect.size.h)
+    } else {
+        (rect.loc.y, rect.loc.y + rect.size.h + extra)
+    }
+}
+
 #[test]
 fn cards_keep_the_window_aspect_at_the_shared_scale() {
     let windows = vec![
@@ -74,10 +84,13 @@ fn scrolling_wraps_after_one_full_period() {
         .map(|id| (id as u64, size(1100., 700.)))
         .collect();
     let start = rail_geometry(area(800.), 1., &windows, 0., &tuning());
-    // Heights are uniform, so the period is ten card slots.
+    // Heights are uniform, so the period is ten card bands. Each band
+    // includes the vertical room the sheared mesh adds outside its slot.
     let base = (800. * tuning().height_fraction).clamp(tuning().base_min, tuning().base_max);
     let card_height = 700. * base / 800.;
-    let period = card_height * 10. + tuning().gap * 10.;
+    let card_width = 1100. * base / 800.;
+    let extra = card_width * tuning().resting_angle.sin().abs() * tuning().shear;
+    let period = (card_height + extra) * 10. + tuning().gap * 10.;
     let wrapped = rail_geometry(area(800.), 1., &windows, period, &tuning());
     let before: Vec<_> = start
         .cards
@@ -114,13 +127,16 @@ fn an_overflowing_strip_starts_with_the_mru_card_at_the_top() {
         .iter()
         .find(|(id, _, _)| *id == 0)
         .expect("the MRU card is visible");
+    let first_top = visual_bounds(first.1, &tuning()).0;
     assert!(
-        (first.1.loc.y - top).abs() < 0.01,
-        "the MRU card opens the strip: {} vs {top}",
-        first.1.loc.y
+        (first_top - top).abs() < 0.01,
+        "the MRU card opens the strip: {first_top} vs {top}"
     );
     assert!(
-        geometry.cards.iter().all(|(_, rect, _)| rect.loc.y >= top - 0.5),
+        geometry
+            .cards
+            .iter()
+            .all(|(_, rect, _)| visual_bounds(*rect, &tuning()).0 >= top - 0.5),
         "nothing is drawn above the viewport"
     );
 }
@@ -176,11 +192,32 @@ fn the_ring_keeps_the_same_gap_across_the_seam() {
         .iter()
         .find(|(id, _, _)| *id == 9)
         .unwrap();
-    let seam = first.1.loc.y - (last.1.loc.y + last.1.size.h);
+    let seam = visual_bounds(first.1, &tuning()).0 - visual_bounds(last.1, &tuning()).1;
     assert!(
         (seam - tuning().gap).abs() < 0.01,
-        "head and tail keep the card gap: {seam}"
+        "head and tail keep the projected card gap: {seam}"
     );
+}
+
+#[test]
+fn sheared_cards_keep_a_visual_gap_instead_of_merging() {
+    let windows: Vec<_> = (0..12)
+        .map(|id| (id as u64, size(1600., 900.)))
+        .collect();
+    let geometry = rail_geometry(area(900.), 1., &windows, -120., &tuning());
+    let mut bounds: Vec<(f64, f64)> = geometry
+        .cards
+        .iter()
+        .map(|(_, rect, _)| visual_bounds(*rect, &tuning()))
+        .collect();
+    bounds.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for pair in bounds.windows(2) {
+        let gap = pair[1].0 - pair[0].1;
+        assert!(
+            gap >= tuning().gap - 0.01,
+            "projected cards keep their visual gap: {gap}"
+        );
+    }
 }
 
 #[test]
@@ -197,12 +234,11 @@ fn a_short_strip_stays_centred_and_opaque() {
     let card = geometry.cards[0].1;
     assert!(card.loc.y > 0., "cards sit inside the working area");
     assert!(geometry.cards.iter().all(|(_, _, alpha)| *alpha == 1.));
-    let top = geometry.cards.first().unwrap().1.loc.y;
-    let bottom = geometry.cards.last().unwrap().1.loc.y
-        + geometry.cards.last().unwrap().1.size.h;
+    let top = visual_bounds(geometry.cards.first().unwrap().1, &tuning()).0;
+    let bottom = visual_bounds(geometry.cards.last().unwrap().1, &tuning()).1;
     assert!(
         (top + bottom - 800.).abs() < 0.01,
-        "the short strip is vertically centred"
+        "the projected short strip is vertically centred: {top}..{bottom}"
     );
 }
 
@@ -222,12 +258,12 @@ fn a_custom_tuning_changes_the_rail_without_touching_the_state_machine() {
     assert!((default_card.size.h - 80.).abs() < 0.01);
     assert!((tuned_card.size.h - 160.).abs() < 0.01);
 
-    let gap = |geometry: &RailGeometry| {
-        geometry.cards[1].1.loc.y
-            - (geometry.cards[0].1.loc.y + geometry.cards[0].1.size.h)
+    let gap = |geometry: &RailGeometry, tuning: &StageRailTuning| {
+        visual_bounds(geometry.cards[1].1, tuning).0
+            - visual_bounds(geometry.cards[0].1, tuning).1
     };
-    assert!((gap(&default) - 16.).abs() < 0.01);
-    assert!((gap(&tuned) - 40.).abs() < 0.01);
+    assert!((gap(&default, &tuning()) - 16.).abs() < 0.01);
+    assert!((gap(&tuned, &custom) - 40.).abs() < 0.01);
 }
 
 #[test]

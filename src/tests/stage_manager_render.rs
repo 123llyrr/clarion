@@ -983,8 +983,11 @@ fn an_overflowing_rail_scrolls_and_fades_its_edges() {
     );
 
     // One full period comes back to the same ring position, so the wheel
-    // wraps instead of stopping at either end.
-    let period = middle.geometry.size.h * 8. + 16. * 8.;
+    // wraps instead of stopping at either end. Each reserved band includes the
+    // vertical room the sheared card mesh adds outside its slot.
+    let tuning = crate::ui::stage_manager::StageRailTuning::default();
+    let extra = middle.geometry.size.w * tuning.resting_angle.sin().abs() * tuning.shear;
+    let period = (middle.geometry.size.h + extra) * 8. + tuning.gap * 8.;
     f.clarion()
         .stage_manager_ui
         .scroll_by(&output, period);
@@ -1051,7 +1054,7 @@ fn hovering_a_card_only_turns_it_partway() {
 }
 
 #[test]
-fn the_close_badge_keeps_its_card_hovered_over_the_slot_above() {
+fn the_close_badge_keeps_its_card_hovered_outside_the_slot() {
     let mut f = setup_many(1., 3);
     let output = f.clarion_output(1);
     let view = f
@@ -1082,36 +1085,19 @@ fn the_close_badge_keeps_its_card_hovered_over_the_slot_above() {
         .copied()
         .unwrap();
     let close = lower.close.expect("hover shows the close badge");
-    let above = plan
-        .cards
-        .iter()
-        .find(|card| card.core_id != lower.core_id && card.interactive)
-        .expect("the upper card")
-        .geometry;
-
-    // Find the part of the badge that overlaps the upper slot.
-    let mut overlap = None;
-    for x in 0..=20 {
-        for y in 0..=20 {
-            let point = Point::from((
-                close.rect.loc.x + close.rect.size.w * (f64::from(x) / 20.),
-                close.rect.loc.y + close.rect.size.h * (f64::from(y) / 20.),
-            ));
-            if above.contains(point) {
-                overlap = Some(point);
-                break;
-            }
-        }
-        if overlap.is_some() {
-            break;
-        }
-    }
-    let point = overlap.unwrap_or_else(|| {
-        panic!(
-            "the badge overhangs the card above: lower={:?} close={:?} above={:?}",
-            lower.geometry, close.rect, above
-        )
-    });
+    // The badge is projected past the card's top edge. A pointer on that
+    // overhang still belongs to the hovered card even though it is outside the
+    // card's own slot.
+    let point = Point::from((
+        close.rect.loc.x + close.rect.size.w / 2.,
+        close.rect.loc.y + 2.,
+    ));
+    assert!(
+        !lower.geometry.contains(point),
+        "the probe point is on the badge overhang: close={:?} card={:?}",
+        close.rect,
+        lower.geometry
+    );
     assert_eq!(
         f.clarion().stage_manager_ui.hovered(&output),
         Some(lower.core_id)
@@ -1120,7 +1106,7 @@ fn the_close_badge_keeps_its_card_hovered_over_the_slot_above() {
     assert_eq!(
         f.clarion().stage_manager_ui.hovered(&output),
         Some(lower.core_id),
-        "the close badge keeps its own card hovered over the slot above"
+        "the close badge keeps its own card hovered outside its slot"
     );
     f.clarion().clock.set_complete_instantly(false);
 }

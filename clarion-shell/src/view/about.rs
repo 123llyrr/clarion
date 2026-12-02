@@ -22,11 +22,11 @@ impl ShellView {
             facts.hostname.clone()
         };
         let mut specs = div()
-            .w(px(280.))
-            .mt(px(18.))
+            .w(px(340.))
+            .mt(px(20.))
             .flex()
             .flex_col()
-            .gap(px(4.));
+            .gap(px(6.));
         for (key, label, value) in about_rows(facts) {
             if value.is_empty() {
                 continue;
@@ -47,13 +47,13 @@ impl ShellView {
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .px(px(16.))
-                    .pt(px(14.))
+                    .px(px(23.))
+                    .pt(px(23.))
                     .child(
                         div()
                             .id("about-close")
                             .debug_selector(|| "about-close".into())
-                            .size(px(12.))
+                            .size(px(super::POPUP_CLOSE_SIZE))
                             .rounded_full()
                             .bg(rgb(0xff5f57))
                             .cursor_pointer()
@@ -69,8 +69,8 @@ impl ShellView {
                     .flex()
                     .flex_col()
                     .items_center()
-                    .px(px(28.))
-                    .pb(px(16.))
+                    .px(px(32.))
+                    .pb(px(20.))
                     .child(div().flex_1())
                     .child(laptop_art())
                     .child(
@@ -81,8 +81,8 @@ impl ShellView {
                             .max_w_full()
                             .whitespace_nowrap()
                             .text_ellipsis()
-                            .text_size(px(26.))
-                            .line_height(px(32.))
+                            .text_size(px(32.))
+                            .line_height(px(40.))
                             .font_weight(FontWeight::BOLD)
                             .child(name),
                     )
@@ -91,8 +91,8 @@ impl ShellView {
                             .id("about-subtitle")
                             .debug_selector(|| "about-subtitle".into())
                             .mt(px(2.))
-                            .text_size(px(12.))
-                            .line_height(px(17.))
+                            .text_size(px(14.))
+                            .line_height(px(19.))
                             .text_color(p.muted)
                             .child(subtitle),
                     )
@@ -102,8 +102,8 @@ impl ShellView {
                             .id("about-more")
                             .debug_selector(|| "about-more".into())
                             .mt(px(20.))
-                            .h(px(30.))
-                            .px(px(18.))
+                            .h(px(34.))
+                            .px(px(20.))
                             .rounded_full()
                             .bg(p.card)
                             .cursor_pointer()
@@ -112,8 +112,8 @@ impl ShellView {
                             .items_center()
                             .child(
                                 div()
-                                    .text_size(px(12.))
-                                    .line_height(px(16.))
+                                    .text_size(px(14.))
+                                    .line_height(px(18.))
                                     .child("更多信息…"),
                             )
                             .on_click(move |_, _, cx| {
@@ -128,10 +128,10 @@ impl ShellView {
                             .flex()
                             .flex_col()
                             .items_center()
-                            .gap(px(2.))
+                            .gap(px(3.))
                             .pt(px(12.))
-                            .text_size(px(10.))
-                            .line_height(px(13.))
+                            .text_size(px(11.))
+                            .line_height(px(15.))
                             .text_color(p.muted)
                             .child("Clarion 桌面环境")
                             .child("© 2026 Clarion · GPL-3.0-or-later"),
@@ -156,19 +156,19 @@ impl ShellView {
             .and_then(|path| path.file_name())
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| title.to_owned());
-        let artwork = crate::file_icons::whole_icon(path, is_dir, &[], 140., 0.);
-        let mut specs = div().w(px(320.)).flex().flex_col().gap(px(6.));
+        let artwork = crate::file_icons::whole_icon(path, is_dir, &[], 200., 0.);
+        let mut specs = div().w(px(430.)).flex().flex_col().gap(px(8.));
         for (label, value) in rows {
             specs = specs.child(
                 div()
                     .flex()
                     .items_start()
-                    .gap(px(12.))
-                    .text_size(px(12.))
-                    .line_height(px(17.))
+                    .gap(px(14.))
+                    .text_size(px(14.))
+                    .line_height(px(19.))
                     .child(
                         div()
-                            .w(px(56.))
+                            .w(px(72.))
                             .flex_none()
                             .pt(px(1.))
                             .text_right()
@@ -189,17 +189,17 @@ impl ShellView {
                                 div()
                                     .id("info-copy-path")
                                     .debug_selector(|| "info-copy-path".into())
-                                    .size(px(18.))
+                                    .size(px(20.))
                                     .flex_none()
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .rounded(px(5.))
+                                    .rounded(px(6.))
                                     .cursor_pointer()
                                     .hover(move |style| style.bg(p.line))
                                     .child(self.glyph(
                                         &self.themed_glyph_path("edit-copy-symbolic", "clipboard.svg"),
-                                        13.,
+                                        15.,
                                         p,
                                     ))
                                     .on_click(move |_, _, cx| {
@@ -221,35 +221,40 @@ impl ShellView {
             .flex()
             .flex_col()
             .items_center()
-            .px(px(26.))
-            .pt(px(32.))
-            .pb(px(28.))
+            .px(px(28.))
+            .pt(px(64.))
+            .pb(px(24.))
             .child(div().child(artwork))
             .child(
                 div()
-                    .mt(px(10.))
+                    .mt(px(14.))
                     .w_full()
                     .text_center()
-                    .text_size(px(15.))
-                    .line_height(px(19.))
+                    .text_size(px(22.))
+                    .line_height(px(28.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .line_clamp(2)
                     .child(filename),
             )
-            .child(div().mt(px(14.)).child(specs))
+            .child(div().mt(px(20.)).child(specs))
             .child(
                 div()
                     .id("info-close")
                     .debug_selector(|| "info-close".into())
                     .absolute()
-                    .left(px(14.))
-                    .top(px(12.))
-                    .size(px(16.))
+                    .left(px(20.))
+                    .top(px(20.))
+                    .size(px(22.))
                     .flex()
                     .items_center()
                     .justify_center()
                     .cursor_pointer()
-                    .child(div().size(px(12.)).rounded_full().bg(rgb(0xff5f57)))
+                    .child(
+                        div()
+                            .size(px(super::POPUP_CLOSE_SIZE))
+                            .rounded_full()
+                            .bg(rgb(0xff5f57)),
+                    )
                     .on_click(move |_, _, cx| {
                         close.update(cx, |host, cx| host.handle(Action::Close, cx))
                     }),
@@ -257,108 +262,6 @@ impl ShellView {
             .into_any_element()
     }
 
-    /// The native application chooser, opened for a file from any folder.
-    pub(super) fn open_with_card(
-        &self,
-        path: &std::path::Path,
-        apps: &[crate::app::OpenWithApp],
-        p: Palette,
-    ) -> AnyElement {
-        let close = self.host.clone();
-        let host = self.host.clone();
-        let filename = path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let mut rows = div().w(px(340.)).flex().flex_col().gap(px(2.));
-        for app in apps {
-            let desktop = app.desktop_file.clone();
-            let target = path.to_path_buf();
-            let host = host.clone();
-            let selector = format!("open-with-{}", app.desktop_file.display());
-            let mut row = div()
-                .id(SharedString::from(selector.clone()))
-                .debug_selector(move || selector.clone())
-                .h(px(38.))
-                .px(px(10.))
-                .rounded(px(8.))
-                .flex()
-                .items_center()
-                .gap(px(10.))
-                .cursor_pointer()
-                .hover(move |row| row.bg(p.line));
-            if let Some(icon) = app.icon.clone() {
-                row = row.child(img(icon).size(px(26.)).object_fit(ObjectFit::Contain));
-            } else {
-                row = row.child(div().size(px(26.)));
-            }
-            rows = rows.child(
-                row.child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        .child(app.name.clone()),
-                )
-                .on_click(move |_, _, cx| {
-                    host.update(cx, |host, cx| {
-                        host.handle(
-                            Action::Backend(crate::backend::Command::LaunchDesktopWithPaths(
-                                desktop.clone(),
-                                vec![target.clone()],
-                            )),
-                            cx,
-                        );
-                        host.handle(Action::Close, cx);
-                    })
-                }),
-            );
-        }
-        div()
-            .id("open-with-card")
-            .relative()
-            .size_full()
-            .flex()
-            .flex_col()
-            .items_center()
-            .px(px(26.))
-            .pt(px(36.))
-            .pb(px(26.))
-            .child(
-                div()
-                    .text_size(px(17.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("打开方式"),
-            )
-            .child(
-                div()
-                    .mt(px(2.))
-                    .text_size(px(11.))
-                    .text_color(p.muted)
-                    .child(filename),
-            )
-            .child(div().mt(px(12.)).child(rows))
-            .child(
-                div()
-                    .id("open-with-close")
-                    .debug_selector(|| "open-with-close".into())
-                    .absolute()
-                    .left(px(14.))
-                    .top(px(12.))
-                    .size(px(16.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .child(div().size(px(12.)).rounded_full().bg(rgb(0xff5f57)))
-                    .on_click(move |_, _, cx| {
-                        close.update(cx, |host, cx| host.handle(Action::Close, cx))
-                    }),
-            )
-            .into_any_element()
-    }
 }
 
 /// The device illustration at the top of the card: a dark bezel, a blue screen
@@ -368,20 +271,20 @@ fn laptop_art() -> AnyElement {
     div()
         .relative()
         .mt(px(4.))
-        .w(px(232.))
-        .h(px(146.))
+        .w(px(278.))
+        .h(px(175.))
         .child(
             div()
                 .absolute()
-                .left(px(18.))
-                .right(px(18.))
+                .left(px(22.))
+                .right(px(22.))
                 .top(px(0.))
-                .h(px(133.))
-                .rounded(px(9.))
+                .h(px(160.))
+                .rounded(px(11.))
                 .bg(rgb(0x1b1b1e))
-                .p(px(6.))
+                .p(px(7.))
                 .child(
-                    div().size_full().rounded(px(4.)).bg(linear_gradient(
+                    div().size_full().rounded(px(5.)).bg(linear_gradient(
                         180.,
                         linear_color_stop(rgb(0x1f6fd0), 0.),
                         linear_color_stop(rgb(0x71c3ff), 1.),
@@ -394,8 +297,8 @@ fn laptop_art() -> AnyElement {
                 .left(px(0.))
                 .right(px(0.))
                 .bottom(px(0.))
-                .h(px(13.))
-                .rounded(px(4.))
+                .h(px(16.))
+                .rounded(px(5.))
                 .bg(linear_gradient(
                     180.,
                     linear_color_stop(rgb(0xd9d9de), 0.),
@@ -405,9 +308,9 @@ fn laptop_art() -> AnyElement {
         .child(
             div()
                 .absolute()
-                .left(px(96.))
-                .bottom(px(3.))
-                .w(px(40.))
+                .left(px(115.))
+                .bottom(px(4.))
+                .w(px(48.))
                 .h(px(3.))
                 .rounded(px(2.))
                 .bg(rgb(0x8a8a90)),
@@ -419,12 +322,12 @@ fn spec_row(key: &'static str, label: &'static str, value: String, p: Palette) -
     div()
         .debug_selector(move || format!("about-row-{key}"))
         .flex()
-        .gap(px(10.))
-        .text_size(px(12.))
-        .line_height(px(17.))
+        .gap(px(12.))
+        .text_size(px(14.))
+        .line_height(px(19.))
         .child(
             div()
-                .w(px(64.))
+                .w(px(72.))
                 .flex_none()
                 .text_right()
                 .text_color(p.muted)
