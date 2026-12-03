@@ -68,7 +68,11 @@ impl Default for StageRailTuning {
             reveal_px: 6.,
             close_pad: 40.,
             inset: 10.,
-            gap: 16.,
+            // The sheared bands reserve extra height above the slot, so the
+            // visual gap now matches this value. Keep it tighter than the old
+            // 16px slot gap; the previous layout only looked tight because
+            // the projected cards overlapped by several pixels.
+            gap: 11.,
             height_fraction: 0.10,
             base_min: 56.,
             base_max: 176.,

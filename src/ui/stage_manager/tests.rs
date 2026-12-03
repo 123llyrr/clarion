@@ -262,7 +262,7 @@ fn a_custom_tuning_changes_the_rail_without_touching_the_state_machine() {
         visual_bounds(geometry.cards[1].1, tuning).0
             - visual_bounds(geometry.cards[0].1, tuning).1
     };
-    assert!((gap(&default, &tuning()) - 16.).abs() < 0.01);
+    assert!((gap(&default, &tuning()) - tuning().gap).abs() < 0.01);
     assert!((gap(&tuned, &custom) - 40.).abs() < 0.01);
 }
 
