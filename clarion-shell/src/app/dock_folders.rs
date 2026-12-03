@@ -222,10 +222,7 @@ impl Host {
         let sort = preference.sort;
         let descending = preference.descending;
         let generation = {
-            let generation = self
-                .folder_scan_generation
-                .entry(path.clone())
-                .or_insert(0);
+            let generation = self.folder_scan_generation.entry(path.clone()).or_insert(0);
             *generation = generation.wrapping_add(1);
             *generation
         };
@@ -234,7 +231,16 @@ impl Host {
         cx.spawn(async move |_, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { scan_folder(&scan_path, sort, descending) })
+                .spawn(async move {
+                    let result = scan_folder(&scan_path, sort, descending);
+                    // Warm the previews on this thread: the popup's first
+                    // paint then only reads the icon caches instead of
+                    // decoding every picture on the UI thread.
+                    if let Ok(snapshot) = &result {
+                        crate::dock_folder::warm_previews(&snapshot.entries);
+                    }
+                    result
+                })
                 .await;
             let _ = host.update(cx, |host, cx| {
                 if host.folder_scan_generation.get(&path).copied() != Some(generation) {
@@ -242,12 +248,14 @@ impl Host {
                 }
                 match result {
                     Ok(snapshot) => {
-                        host.dock_folder_cache.insert(path.clone(), Arc::new(snapshot));
+                        host.dock_folder_cache
+                            .insert(path.clone(), Arc::new(snapshot));
                         host.dock_folder_errors.remove(&path);
                     }
                     Err(error) => {
                         host.dock_folder_cache.remove(&path);
-                        host.dock_folder_errors.insert(path.clone(), error.to_string());
+                        host.dock_folder_errors
+                            .insert(path.clone(), error.to_string());
                     }
                 }
                 host.changed(cx);

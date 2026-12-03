@@ -112,7 +112,7 @@ Recommends:     gnome-keyring
 # Suggested utilities, bound in the default config
 Recommends:     alacritty
 Recommends:     fuzzel
-Recommends:     swaylock
+Recommends:     hyprlock
 Recommends:     waybar
 # Suggested utilities
 Recommends:     swaybg
@@ -153,6 +153,7 @@ target/rpm/clarion completions zsh > ./_clarion
 %install
 %cargo_install
 install -Dm755 -t %{buildroot}%{_bindir} target/rpm/clarion-settings target/rpm/clarion-shell
+install -Dm644 clarion-settings/assets/clarion-settings.png %{buildroot}%{_datadir}/icons/hicolor/256x256/apps/clarion-settings.png
 
 install -Dm755 -t %{buildroot}%{_bindir} ./resources/clarion-session
 install -Dm644 -t %{buildroot}%{_datadir}/wayland-sessions ./resources/clarion.desktop
@@ -179,11 +180,14 @@ install -Dm644 -t %{buildroot}%{zsh_completions_dir} ./_clarion
 %license LICENSE
 %license THIRD_PARTY_NOTICES.md
 %license third_party/gpui/LICENSE-APACHE
+%license third_party/smithay/LICENSE.txt
+%license third_party/blade-graphics/LICENSE
 %doc README.md
 %doc resources/default-config.kdl
 %doc docs/wiki
 %{_bindir}/clarion
 %{_bindir}/clarion-settings
+%{_datadir}/icons/hicolor/256x256/apps/clarion-settings.png
 %{_bindir}/clarion-shell
 %{_bindir}/clarion-shell-msg
 %{_bindir}/realand-shell

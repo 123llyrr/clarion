@@ -4,7 +4,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use clarion_launcher::catalog::DesktopApp;
+use clarion_launcher::catalog::{AppCatalog, DesktopApp};
+
+use crate::app::OpenWithApp;
 
 pub fn path_mime(path: &Path) -> Option<String> {
     if path.as_os_str().as_encoded_bytes().contains(&0) {
@@ -38,6 +40,42 @@ pub fn app_supports_mime(app: &DesktopApp, mime: &str) -> bool {
     })
 }
 
+fn open_with_app(app: &DesktopApp) -> OpenWithApp {
+    OpenWithApp {
+        name: app.name.clone(),
+        desktop_file: app.desktop_file.clone(),
+        icon: app.icon_path.clone(),
+    }
+}
+
+fn sorted(mut apps: Vec<OpenWithApp>) -> Vec<OpenWithApp> {
+    apps.sort_by_key(|app| app.name.to_lowercase());
+    apps.dedup_by(|a, b| a.desktop_file == b.desktop_file);
+    apps
+}
+
+/// The applications that claim one path, used by the context menu's Open With
+/// flyout.
+pub fn open_with_apps(catalog: &AppCatalog, path: &Path) -> Vec<OpenWithApp> {
+    let Some(mime) = path_mime(path) else {
+        return Vec::new();
+    };
+    sorted(
+        catalog
+            .apps()
+            .iter()
+            .filter(|app| app_supports_mime(app, &mime))
+            .map(open_with_app)
+            .collect(),
+    )
+}
+
+/// Every installed application, for the chooser that is opened from the
+/// flyout's "other applications" row. The chooser searches this list.
+pub fn installed_apps(catalog: &AppCatalog) -> Vec<OpenWithApp> {
+    sorted(catalog.apps().iter().map(open_with_app).collect())
+}
+
 pub fn app_accepts_paths(app: &DesktopApp, paths: &[PathBuf]) -> bool {
     if paths.is_empty() || paths.len() > 16 {
         return false;
@@ -68,7 +106,9 @@ mod tests {
             category: clarion_launcher::catalog::AppCategory::Other,
             icon_path: None,
             icon_name: None,
+            startup_wm_class: None,
             mime_types: mime_types.iter().map(|mime| (*mime).into()).collect(),
+            actions: Vec::new(),
         }
     }
 
@@ -90,6 +130,43 @@ mod tests {
 
         app.mime_types = vec!["*/*".into()];
         assert!(app_accepts_paths(&app, &[file]));
+    }
+
+    #[test]
+    fn installed_apps_lists_every_entry_while_open_with_narrows_by_type() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        let applications = data.join("applications");
+        std::fs::create_dir_all(&applications).unwrap();
+        for (name, mime) in [("Reader", "text/plain;"), ("Painter", "image/png;")] {
+            std::fs::write(
+                applications.join(format!("{}.desktop", name.to_lowercase())),
+                format!(
+                    "[Desktop Entry]\nType=Application\nName={name}\nExec=/bin/true\nMimeType={mime}\n"
+                ),
+            )
+            .unwrap();
+        }
+        let mut environment = std::collections::HashMap::new();
+        environment.insert("XDG_DATA_HOME".into(), data.to_string_lossy().into_owned());
+        environment.insert(
+            "XDG_DATA_DIRS".into(),
+            root.path().join("system").to_string_lossy().into_owned(),
+        );
+        let catalog = AppCatalog::load(&environment).unwrap();
+        let names = |apps: Vec<OpenWithApp>| {
+            apps.into_iter().map(|app| app.name).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names(installed_apps(&catalog)),
+            vec!["Painter".to_string(), "Reader".to_string()]
+        );
+        let text = root.path().join("notes.txt");
+        std::fs::write(&text, b"x").unwrap();
+        assert_eq!(
+            names(open_with_apps(&catalog, &text)),
+            vec!["Reader".to_string()]
+        );
     }
 
     #[test]

@@ -158,6 +158,83 @@ CLARION_VULKAN_TEST_NODE=/dev/dri/renderD128 cargo test --locked -p clarion --li
 CLARION_VULKAN_TEST_NODE=/dev/dri/renderD128 cargo test --locked -p clarion --lib native_output_prewarm_builds_standard_formats_before_first_draw -- --ignored --nocapture --test-threads=1
 ```
 
+## 空闲显存池：为什么 8 GB 机器会掉得很快（2026-11-29）
+
+现象：多开几个应用后显存下降很快，且关掉应用也只回来一部分。用 `CLARION_VRAM_REPORT=1`
+（每 120 帧打印 `vram: <N> live textures, <MiB> (own, scratch, colour), largest=[wxhxbpp=MiB ...]`）
+量到的分解：
+
+```
+before: 65 live textures, 1434 MiB (own 933, scratch 505)
+largest = [3200x2000x8=50.0 ×4   3886x3000x8=91.1   3806x2920x8=85.5
+           3886x3000x4=45.6      3846x2962x4=45.2]
+```
+
+- FP16 那几张是**颜色转换中间目标**：`frame.rs::convert_color` 为每个色彩空间与场景不同的
+  元素分配一张**源尺寸**的 `R16G16B16A16_SFLOAT` scratch，窗口多大它就多大（含阴影边距
+  后正是 3886x3000×8 = 91 MiB）。
+- 它们和普通 scratch 共用同一个 `Arc<Mutex<ScratchPool>>`（`ColorScratchPool::new` 传入
+  `renderer.scratch_textures.clone()`），所以日志里 `scratch` 与 `colour` 恒等。
+- 池上限原本是 `(显存总量 / 8).clamp(256 MiB, 512 MiB)`：8 GB 卡 → 钳到 **512 MiB**，
+  实测长期停在 500.9 MiB。注释里写明依据是「六张 4K FP16 窗口转换需要超过 256 MiB」。
+
+而且原有的一次性回收挂在「`last_submitted_at` 超过 5 秒」上——桌面活着时 shell 每 60 ms
+就提交一次，这个条件**永不成立**，所以一行回收都没跑过。
+
+## 改动（三处）
+
+1. `render_helpers/vulkan/frame.rs`：池上限恒定 **256 MiB**（`MAX_IDLE_SCRATCH_BYTES =
+   BASE_IDLE_SCRATCH_BYTES`），不再随显存容量放大到 512 MiB；
+2. `backend/tty.rs`：每 `TEXTURE_CLEANUP_FRAMES` 帧检查一次，超过 256 MiB 就 `trim_to`，
+   **不依赖空闲**（走的是池子本来就有的淘汰路径，没有引入新的生命周期语义）；
+3. `backend/tty.rs`：`vram:` 日志增加 `colour` 字段（与 `scratch` 同源，便于验证）。
+
+## 实测（单屏 3200x2000@120，重启后 30 秒）
+
+| 指标 | 改动前 | 改动后 |
+| --- | --- | --- |
+| `scratch` | 500.9 MiB | **235.9 MiB**（≤ 256 预算） |
+| 纹理总量 | 1068.8 MiB | **770.4 MiB** |
+| `nvidia-smi` 中 `clarion` | 897–943 MiB | **521 MiB（−380 MiB）** |
+| `Render wall` p50 | 0.316–0.363 ms | **0.363 ms**（冷启动瞬间 0.844，预热后回落） |
+| `Late fixed-refresh` | 14.5% | **14.5%** |
+
+代价：把「六张 4K HDR 窗口转换」的常驻工作集从 512 MiB 收到 256 MiB，那种负载下会改为按需
+重新分配。若要同时照顾 4K HDR 多窗口，应把上限改为按输出尺寸缩放
+（`max(256 MiB, 3 × 单屏 FP16 转换尺寸)`），而不是固定值。
+
+## 每块窗口一张 FP16 转换目标：这不是浪费（2026-11-29 实测结论）
+
+显存里最显眼的一类分配是「元素尺寸的颜色转换目标」（全屏 3200x2000x8 = 50 MiB，窗口加阴影边距
+可达 3886x3000x8 = 91 MiB）。用 `CLARION_COLOR_TRACE=1` 打出的统计与一次性采样解释了它：
+
+```
+colour: bypassed 42514 converted 1587 (alpha 1587, hdr 0)
+colour source: fmt=B8G8R8A8_UNORM intent=Perceptual alpha=true primaries=Srgb
+               transfer=Srgb min=0.2 scale=79.8 ref=80 max=80
+               场景: ref=80 max=80 min=0
+```
+
+- 挡住「免转换」的不是 alpha，也不是格式：是 **0.2 nit 的黑位**（面板黑按参考白归一，
+  `0.5 * 80 / 203 ≈ 0.197`）加上 `intent=Perceptual`。
+- 这次转换在做**黑位补偿**：内容 0 nit 黑 → 面板黑。它是否可见取决于输出位深：
+  `0.2 / 80 = 0.25 %`，在 8 位下约 0.6 个码值（不可见），在 10 位下约 2.5 个码值（可见）。
+- 本机默认扫描输出是 **10 位**（`gles_swapchain_candidates` 优先
+  `SUPPORTED_COLOR_FORMATS_10BIT = [Abgr2101010, Argb2101010, Argb8888, Abgr8888]`），
+  所以这些转换是真实工作，不是浪费。
+
+因此以下三种「优化」都被验证并回退，不要再试：
+
+1. 放行 alpha 源的恒等旁路——需要一个在这台机器上永远不成立的 `perceptual_sdr_scene_identity`；
+2. 量化容差旁路——只在 8 位输出下成立，且会在 8 位下**悄悄丢掉黑位补偿**；
+3. 把转换目标从 FP16 降到 8 位——同上，等于取消补偿，而不是省内存。
+
+真正能省的做法只有一条：把这次变换**折进绘制着色器**，在采样时完成，从而不再需要中间目标。
+那是渲染器改造（类似 `clipped_surface.frag` 的做法），不是开关或预算调整。
+
+已经落地的相关收益是池上限（见上一节），以及 `CLARION_COLOR_TRACE` / `CLARION_FRAME_WORK`
+这两套观测：`bypassed` 比 `converted` 高一个数量级，说明大多数元素本来就直采。
+
 ## 内存占用与泄漏排查
 
 ```sh
@@ -242,3 +319,78 @@ GLES 通用冻结路径的等待保持不变，不能通过直接删除等待来
 
 这项修改减少了原生缩放提交中的同步阻塞，不证明它是此前所有桌面停顿的根因。
 需要新会话的同场景帧时间与输入记录才能评估端到端收益。
+
+## 静置时空转的帧请求（已尝试，未采用）
+
+`clarion` 静置占用一度在 20–30%，其中稳定的一部分是「每个 vblank 都被要求渲染一帧」。逐层量下来的结论：
+
+- 合成器侧不是源头：estimated-vblank 定时器的出口全是 `SendCallbacks`，没有 `QueueRedraw`——它只是回帧回调，没有自己续期。
+- 源头在客户端：gpui 的 `WaylandWindowStatePtr::frame()` 在分发处理器**之前**无条件
+  `wl_surface.frame(...)`，于是每个窗口在每个 vblank 都要一帧。`GPUI_FRAME_TRACE=1` 显示这些帧
+  `dirty=false force=false needs_present=false`：什么也没画。
+- 两块屏 120 Hz + 60 Hz ≈ 190 帧/秒，其中绝大多数是 `NoDamage`，但每帧仍要走
+  `update_render_elements` 与场景准备（`clarion msg frame-timings` 的 Render wall：HDMI 0.69 ms、
+  eDP 0.17 ms，p50）。
+
+尝试过的修法：帧回调按需武装（`PlatformWindow::request_frame`，三条脏标记路径接线，外加「第 N 个空帧也武装一次」的兜底）。收益是真实的——静置时合成器主线程 **6.8% → 0.7%**，渲染 **190 → 4–7 帧/秒**，`clarion-shell` 0%。
+
+但两次都出现了可见回归，最终回退：
+
+1. 只接 `apply_refresh_effect` 时，Dock 放大动画与桌面组件停止更新——`cx.notify()` 走的是
+   `Window::refresh`，那条线没接。
+2. 三条路径全部接线后仍不可靠：冷启动时 shell 的表面会冻在旧帧上。这次用像素比对确认——
+   相隔 65 秒的两张截图里，顶栏区域与桌面区域**变化像素为 0**（同期全屏有 513750 像素变化），
+   而 `GPUI_FRAME_TRACE` 同时显示每个回调都 `dirty=true`、每帧都在尝试绘制。
+
+结论：能否正确唤醒覆盖的是 gpui 的整个刷新语义，靠「补路径 + 兜底」无法证明其完备。要安全地拿到这 6 个百分点，需要把「是否需要一帧」收成 gpui 内部的**单一脏计数**（而不是多个 mark 点各自通知），那是渲染调度层的重构，不是一次局部优化。当前保持上游行为（每 vblank 武装）。
+
+上游现状（2026-11-29 查到，决定这件事该怎么归档）：这不是 Clarion 独有的定制需求，而是 gpui
+已被上游修掉的已知浪费。`zed-industries/zed` 在 2026-08-21 合入
+`gpui: Make the Wayland render loop demand-driven`（#60690，`+465 −62`，8 个文件，关闭 #55345），
+提交说明明确指出「Wayland 是唯一帧节拍带条件的平台……GPUI 假设节拍无条件到达（此前是 Wayland 后端
+伪造的），于是空闲的全屏窗口收不到回调并冻结」。也就是说：无条件 `surface.frame()` 是上游为规避
+「回调不来」而做的兜底，代价是显示刷新率的空闲唤醒；上游的正解是**按需驱动的渲染循环**。
+
+本 fork 的 gpui 固定在 0.2.2，早于该提交，因此仍带这份浪费；本文件上面那种「局部接线 + 兜底」的
+尝试（60 行量级）正是上游用 465 行解决的那件事的子集，失败模式也一样（漏唤醒 → 表面冻结）。
+
+结论：要拿到这 ~3.6%，正确做法是**移植上游 #60690 的按需循环**（必要时连同
+`gpui_linux: Keep Wayland frames going when a frame misses a repaint` 一起），而不是在 0.2.2 上
+继续自创补丁；验收用上面那套像素比对 + 「顶栏时钟必须走」。
+
+### 2026-11-29 晚间：三次尝试、测到的真实数字与最终结论
+
+在一台只有 eDP-2（3200x2000@120 Hz）的会话上，用 `CLARION_FRAME_WORK=1` 打出的
+`FRAME 5s` 统计把这件事量清了：
+
+```
+FRAME 5s: changed ~3500  rendered ~550  skipped 0  animated 0     （每 5 秒）
+→ changed ≈ 700/s   rendered ≈ 110/s   animated ≈ 0
+clarion msg frame-timings: submitted ≈ 16/s
+```
+
+- **`animated ≈ 0`**：动画不是驱动源，Stage Manager 也不背这个锅（运行时开关对比：
+  开 108/s → 关 97/s → 再开 104/s，只差约 10/s）。
+- **`changed ≈ 700/s` 是空提交**：gpui 每个帧回调结束都会 `surface.commit()`，即使这一帧
+  什么都没画；这类提交不附带新缓冲，却让「提交次数」这个信号完全失真。
+- 停掉 shell 后合成器仍渲染 **61/s**（全部 `no damage`），这部分与任何客户端无关。
+- 每帧 `Render wall` p50 ≈ 0.24–0.33 ms，故 110/s ≈ 3–4% 单核，61/s ≈ 1.8%。
+
+合成器侧的「无变化帧快路径」试过三次，三次都有可见回归，已全部回退：
+
+1. 只在 `apply_refresh_effect` 接线时，Dock 放大与桌面组件停止更新；
+2. 三条脏路径全部接线后，**壁纸不再绘制**（桌面窗口的图像加载完成后没拿到帧；截图取证：
+   屏幕边缘是单一 `[32,38,52]`，而壁纸是蓝色系、3310 种颜色）；
+3. 判据改成「场景序号」后，跳过时返回 `RenderResult::NoDamage` —— 而 `NoDamage` 会让帧管线
+   请求 follow-up，跳过又立刻续期，形成**不受 vblank 节流的紧循环**：日志记录
+   `skipped 2583713 changed 0`，libinput 报 `your system is too slow`，整个会话卡死。
+
+结论：跳过空帧的正确语义是 `RenderResult::Skipped`（「什么都没做，不要续期」），而
+「有没有变化」必须取**带缓冲的提交**，不能取提交次数。即便如此，收益上限是
+（110 − 16）次/秒 × 0.3 ms ≈ 2.8%，且要额外处理「重新附加同一缓冲」（wl_shm 单缓冲应用）
+的陈旧风险。当前代码里没有这条快路径，桌面保持上游行为。
+
+真正的正解仍是上游的按需渲染循环（见上文的 #60690）：它把「是否需要一帧」收成一个由核心
+拥有的调度点，同时解决客户端与合成器两侧。等 fork 的 gpui 基线跟进到含该提交的版本后再做。
+
+测量提示：不要在 tool call 运行期间采样合成器 CPU——终端 TUI 的重绘会被算进去，读数会虚高到 12–19%；`ps -eo pcpu` 是终生平均。可信做法是后台采样 20–25 秒、结束回合后再读结果。

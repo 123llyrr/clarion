@@ -90,6 +90,7 @@ pub(crate) struct DeviceDebug {
     pub(crate) disable_monitor_names: bool,
     pub(crate) skip_cursor_only_updates_during_vrr: bool,
     pub(crate) disable_10bit_output: bool,
+    pub(crate) nested_show_host_cursor: bool,
 }
 
 impl From<&Config> for DeviceSettings {
@@ -114,6 +115,7 @@ impl From<&Config> for DeviceSettings {
                 disable_monitor_names: debug.disable_monitor_names,
                 skip_cursor_only_updates_during_vrr: debug.skip_cursor_only_updates_during_vrr,
                 disable_10bit_output: debug.disable_10bit_output,
+                nested_show_host_cursor: debug.nested_show_host_cursor,
             },
         }
     }
@@ -156,6 +158,23 @@ impl Backend {
             Backend::Tty(tty) => tty.with_primary_renderer(f),
             Backend::Winit(winit) => winit.with_primary_renderer(f),
             Backend::Headless(headless) => headless.with_primary_renderer(f),
+        }
+    }
+
+    /// DRM render node of the primary GPU, when the backend has one.
+    ///
+    /// DMA-BUF capture constraints are only advertised when this is available.
+    pub fn primary_render_node(&self) -> Option<smithay::backend::drm::DrmNode> {
+        match self {
+            Backend::Tty(tty) => Some(tty.primary_render_node),
+            Backend::Winit(_) | Backend::Headless(_) => None,
+        }
+    }
+
+    /// Show or hide the host cursor in a nested winit session.
+    pub fn set_host_cursor_visible(&mut self, visible: bool) {
+        if let Backend::Winit(winit) = self {
+            winit.set_cursor_visible(visible);
         }
     }
 

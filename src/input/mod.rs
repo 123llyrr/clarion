@@ -1,14 +1,18 @@
 use std::any::Any;
 use std::collections::hash_map::Entry;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use calloop::timer::{TimeoutAction, Timer};
+use calloop::RegistrationToken;
 use clarion_config::{
-    Action, Bind, Binds, Config, Key, ModKey, Modifiers, MruDirection, SwitchBinds, Trigger,
+    Action, Bind, Binds, BoundAction, Config, Key, ModKey, Modifiers, MruDirection, SwitchBinds,
+    Trigger,
 };
 use clarion_ipc::LayoutSwitchTarget;
 use input::event::gesture::GestureEventCoordinates as _;
+#[cfg(feature = "dbus")]
+use smithay::backend::input::InputTime;
 use smithay::backend::input::{
     AbsolutePositionEvent, Axis, AxisSource, ButtonState, Device, DeviceCapability, Event,
     GestureBeginEvent, GestureEndEvent, GesturePinchUpdateEvent as _, GestureSwipeUpdateEvent as _,
@@ -19,7 +23,9 @@ use smithay::backend::input::{
 };
 use smithay::backend::libinput::LibinputInputBackend;
 use smithay::input::dnd::DnDGrab;
-use smithay::input::keyboard::{keysyms, FilterResult, Keysym, Layout, ModifiersState};
+use smithay::input::keyboard::{
+    keysyms, KeyboardSource, Keysym, KeysymHandle, Layout, ModifiersState,
+};
 use smithay::input::pointer::{
     AxisFrame, ButtonEvent, CursorIcon, CursorImageStatus, Focus, GestureHoldBeginEvent,
     GestureHoldEndEvent, GesturePinchBeginEvent, GesturePinchEndEvent, GesturePinchUpdateEvent,
@@ -147,6 +153,23 @@ impl State {
     where
         I::Device: 'static, // Needed for downcasting.
     {
+        self.process_input_event_from_source(event, KeyboardSource::MAIN);
+    }
+
+    /// Like [`State::process_input_event`], but attributes keyboard events to
+    /// the given [`KeyboardSource`].
+    ///
+    /// Virtual keyboards pass their own source so that synthetic keys can't
+    /// release a key that is still held on the physical keyboard, including the
+    /// releases Smithay emits when a virtual keyboard with pressed keys goes
+    /// away.
+    pub fn process_input_event_from_source<I: InputBackend + 'static>(
+        &mut self,
+        event: InputEvent<I>,
+        source: KeyboardSource,
+    ) where
+        I::Device: 'static, // Needed for downcasting.
+    {
         let _span = clarion_tracy_span!("process_input_event");
 
         // Discrete events observe all motion before them. Continuous pointer packets
@@ -160,6 +183,11 @@ impl State {
         }
 
         if self.clarion.monitors_active {
+            // A DPMS blank must survive the release of the key/button that
+            // triggered it: only an activating event wakes the panels.
+            if should_activate_monitors(&event) {
+                self.clarion.wake_monitors();
+            }
             // Notify the idle-notifier of activity.
             if should_notify_activity(&event) {
                 self.clarion.notify_activity();
@@ -193,6 +221,7 @@ impl State {
             DeviceRemoved { device } => self.on_device_removed(device),
             Keyboard { event } => self.on_keyboard::<I>(
                 event,
+                source,
                 &mut consumed_by_a11y,
                 &mut consumed_by_hotkey_overlay,
             ),
@@ -272,7 +301,11 @@ impl State {
                     self.clarion.touch.insert(device.clone());
                 }
 
-                apply_libinput_settings(&self.clarion.config.borrow().input, device);
+                apply_libinput_settings(
+                    &self.clarion.config.borrow().input,
+                    device,
+                    self.clarion.touchpad_disabled_by_toggle,
+                );
             }
             InputEvent::DeviceRemoved { device } => {
                 self.clarion.touch.remove(device);
@@ -501,13 +534,14 @@ impl State {
     fn on_keyboard<I: InputBackend>(
         &mut self,
         event: I::KeyboardKeyEvent,
+        source: KeyboardSource,
         consumed_by_a11y: &mut bool,
         consumed_by_hotkey_overlay: &mut bool,
     ) {
         let mod_key = self.backend.mod_key(&self.clarion.config.borrow());
 
         let serial = SERIAL_COUNTER.next_serial();
-        let time = Event::time_msec(&event);
+        let time = Event::time(&event);
         let pressed = event.state() == KeyState::Pressed;
 
         // Releasing an older held shortcut must not cancel the newer one.
@@ -527,7 +561,7 @@ impl State {
         #[cfg(feature = "dbus")]
         let block = {
             let block = self.a11y_process_key(
-                Duration::from_millis(u64::from(time)),
+                Duration::from_micros(time.micros()),
                 event.key_code(),
                 event.state(),
             );
@@ -544,16 +578,16 @@ impl State {
         #[cfg(not(feature = "dbus"))]
         let _ = consumed_by_a11y;
 
-        let Some(Some(bind)) = self.clarion.seat.get_keyboard().unwrap().input(
+        let keyboard = self.clarion.seat.get_keyboard().unwrap();
+        let Some((result, mods_changed)) = keyboard.input_intercept(
+            source,
             self,
             event.key_code(),
             event.state(),
-            serial,
-            time,
             |this, mods, keysym| {
                 let key_code = event.key_code();
                 let modified = keysym.modified_sym();
-                let raw = keysym.raw_latin_sym_or_raw_current_sym();
+                let (raw, raw_ascii) = raw_key_symbols(&keysym, key_code);
                 let modifiers = modifiers_from_state(*mods);
                 // XKB has now applied this event. Stop a chord when a modifier
                 // changes, including when its release is consumed by another UI.
@@ -578,8 +612,13 @@ impl State {
                     // modifiers without accidentally leaking them to wl_keyboard.enter. So for now
                     // let's forward modifier releases to the clients here to deal with the most
                     // common case.
-                    if !pressed
-                        && matches!(
+                    if !pressed {
+                        // The accessibility handler consumed the release, so run any pending
+                        // release action here.
+                        let bind = this.clarion.pending_release_binds.remove(&key_code);
+                        this.clarion.suppressed_keys.remove(&key_code);
+
+                        let forward = matches!(
                             modified,
                             Keysym::Shift_L
                                 | Keysym::Shift_R
@@ -589,12 +628,11 @@ impl State {
                                 | Keysym::Super_R
                                 | Keysym::Alt_L
                                 | Keysym::Alt_R
-                        )
-                    {
-                        return FilterResult::Forward;
-                    } else {
-                        return FilterResult::Intercept(None);
+                        );
+                        return bind_intercept_result(bind, forward);
                     }
+
+                    return ShouldInterceptResult::InterceptOnly;
                 }
 
                 if this.clarion.exit_confirm_dialog.is_open() && pressed {
@@ -605,19 +643,21 @@ impl State {
 
                     // Don't send this press to any clients.
                     this.clarion.suppressed_keys.insert(key_code);
-                    return FilterResult::Intercept(None);
+                    return ShouldInterceptResult::InterceptOnly;
                 }
 
                 // Check if all modifiers were released while the MRU UI was open. If so, close the
                 // UI (which will also transfer the focus to the current MRU UI selection).
                 if this.clarion.window_mru_ui.is_open() && !pressed && modifiers.is_empty() {
-                    this.do_action(Action::MruConfirm, false);
+                    this.do_action_with_time(Action::MruConfirm, false, time);
 
-                    if this.clarion.suppressed_keys.remove(&key_code) {
-                        return FilterResult::Intercept(None);
-                    } else {
-                        return FilterResult::Forward;
-                    }
+                    // A pending release action recorded for the key must still run if it closed
+                    // the MRU instead of going through the regular bind lookup.
+                    return released_key_intercept_result(
+                        &mut this.clarion.suppressed_keys,
+                        &mut this.clarion.pending_release_binds,
+                        key_code,
+                    );
                 }
 
                 if pressed && raw == Some(Keysym::Escape) {
@@ -629,7 +669,7 @@ impl State {
                     {
                         pointer.unset_grab(this, serial, time);
                         this.clarion.suppressed_keys.insert(key_code);
-                        return FilterResult::Intercept(None);
+                        return ShouldInterceptResult::InterceptOnly;
                     }
                 }
 
@@ -649,11 +689,53 @@ impl State {
                 ) {
                     *consumed_by_hotkey_overlay = true;
                     this.clarion.queue_redraw_all();
-                    return FilterResult::Intercept(None);
+                    return ShouldInterceptResult::InterceptOnly;
                 }
 
                 if let Some(Keysym::space) = raw {
                     this.clarion.screenshot_ui.set_space_down(pressed);
+                }
+
+                if pressed {
+                    this.cancel_interrupted_release_binds();
+                }
+
+                let is_locked = this.clarion.is_locked();
+
+                // The overflowing Stage Manager rail also scrolls with the
+                // arrow keys while the pointer rests over it.
+                if pressed
+                    && modifiers.is_empty()
+                    && matches!(raw, Some(Keysym::Up | Keysym::Down))
+                    && !is_locked
+                    && !this.clarion.screenshot_ui.is_open()
+                    && !this.clarion.window_mru_ui.is_open()
+                {
+                    let location = this
+                        .clarion
+                        .seat
+                        .get_pointer()
+                        .map(|pointer| pointer.current_location());
+                    if let Some(location) = location {
+                        if let Some((output, position)) = this.clarion.output_under(location) {
+                            let output = output.clone();
+                            if this.clarion.stage_manager_ui.covers(&output, position)
+                                && this.clarion.stage_manager_ui.scrollable(&output)
+                            {
+                                let direction = if matches!(raw, Some(Keysym::Up)) {
+                                    -1.
+                                } else {
+                                    1.
+                                };
+                                let step =
+                                    this.clarion.stage_manager_ui.scroll_step(&output) * direction;
+                                this.clarion.stage_manager_ui.scroll_by(&output, step);
+                                this.clarion.queue_redraw(&output);
+                                this.clarion.suppressed_keys.insert(key_code);
+                                return ShouldInterceptResult::InterceptOnly;
+                            }
+                        }
+                    }
                 }
 
                 let res = {
@@ -662,26 +744,40 @@ impl State {
                     let config = this.clarion.config.borrow();
                     // Keep normal release suppression: changing focus/style or releasing
                     // Super first must not invent a release for an intercepted press.
-                    let bindings =
-                        make_binds_iter(&config, &mut this.clarion.window_mru_ui, modifiers)
-                            .filter(|_| !desktop_shortcut);
+                    let bindings: Vec<_> = make_binds_iter(
+                        &config,
+                        &this.clarion.screenshot_ui,
+                        &mut this.clarion.window_mru_ui,
+                        modifiers,
+                    )
+                    .filter(|_| !desktop_shortcut)
+                    .collect();
+                    #[cfg(feature = "dbus")]
+                    let bindings: Vec<_> = bindings
+                        .into_iter()
+                        .chain(this.clarion.global_shortcuts_portal_binds.binds().iter())
+                        .collect();
 
                     should_intercept_key(
                         &mut this.clarion.suppressed_keys,
+                        &mut this.clarion.pending_release_binds,
+                        &this.clarion.bind_cooldown_timers,
                         bindings,
                         mod_key,
                         key_code,
                         modified,
                         raw,
+                        raw_ascii,
                         pressed,
                         *mods,
-                        &this.clarion.screenshot_ui,
+                        this.clarion.screenshot_ui.is_open(),
                         this.clarion
                             .config
                             .borrow()
                             .input
                             .disable_power_key_handling,
                         is_inhibiting_shortcuts,
+                        is_locked,
                     )
                 };
 
@@ -689,10 +785,10 @@ impl State {
                     && this.clarion.overview_mode_transition_active()
                     && this.clarion.keyboard_focus.is_overview()
                     && modified != Keysym::Escape
-                    && matches!(res, FilterResult::Forward)
+                    && matches!(res, ShouldInterceptResult::Forward)
                 {
                     this.clarion.suppressed_keys.insert(key_code);
-                    return FilterResult::Intercept(None);
+                    return ShouldInterceptResult::InterceptOnly;
                 }
 
                 if pressed
@@ -703,12 +799,12 @@ impl State {
                     && !this.clarion.screenshot_ui.is_open()
                     && !this.clarion.window_mru_ui.is_open()
                     && this.clarion.keyboard_focus.is_overview()
-                    && matches!(res, FilterResult::Forward)
+                    && matches!(res, ShouldInterceptResult::Forward)
                     && this.overview_command(OverviewCommand::StageKey(modified))
                 {
                     this.clarion.suppressed_keys.insert(key_code);
                     this.clarion.queue_redraw_all();
-                    return FilterResult::Intercept(None);
+                    return ShouldInterceptResult::InterceptOnly;
                 }
 
                 if pressed
@@ -719,16 +815,16 @@ impl State {
                 {
                     this.clarion.suppressed_keys.insert(key_code);
                     this.clarion.queue_redraw_all();
-                    return FilterResult::Intercept(None);
+                    return ShouldInterceptResult::InterceptOnly;
                 }
 
-                if matches!(res, FilterResult::Forward) {
+                if matches!(res, ShouldInterceptResult::Forward) {
                     // Preserve user bindings and shortcut inhibitors. Existing configurations
                     // gain the Apps key only when the native Shell is running.
                     if pressed && this.shell_launcher_available() {
                         if let Some(bind) = launcher_key_bind(raw, modifiers) {
                             this.clarion.suppressed_keys.insert(key_code);
-                            return FilterResult::Intercept(Some(bind));
+                            return ShouldInterceptResult::InterceptAndHandle(bind);
                         }
                     }
                     // If we didn't find any bind, try other hardcoded keys.
@@ -739,10 +835,15 @@ impl State {
                             raw.and_then(|raw| hardcoded_overview_bind(raw, *mods, is_expo))
                         {
                             this.clarion.suppressed_keys.insert(key_code);
-                            return FilterResult::Intercept(Some(bind));
+                            return ShouldInterceptResult::InterceptAndHandle(bind);
                         }
                     }
+                }
 
+                if matches!(
+                    res,
+                    ShouldInterceptResult::Forward | ShouldInterceptResult::ForwardAndHandle(_)
+                ) {
                     // Interaction with the active window, immediately update the active window's
                     // focus timestamp without waiting for a possible pending MRU lock-in delay.
                     this.clarion.mru_apply_keyboard_commit();
@@ -754,16 +855,34 @@ impl State {
             return;
         };
 
-        if !pressed {
-            return;
+        // Forward the event to the client unless the key was intercepted.
+        match &result {
+            ShouldInterceptResult::Forward | ShouldInterceptResult::ForwardAndHandle(_) => {
+                keyboard.input_forward(
+                    self,
+                    event.key_code(),
+                    event.state(),
+                    serial,
+                    time,
+                    mods_changed,
+                );
+            }
+            ShouldInterceptResult::InterceptAndHandle(_) | ShouldInterceptResult::InterceptOnly => {
+                if mods_changed {
+                    keyboard.advertise_modifier_state(self);
+                }
+            }
         }
 
-        self.handle_bind(bind.clone());
-
-        // Session-changing actions clear intercepted keys because their
-        // releases may never arrive; do not start a fresh timer afterwards.
-        if self.clarion.suppressed_keys.contains(&event.key_code()) {
-            self.start_key_repeat(bind, event.key_code());
+        match result {
+            ShouldInterceptResult::ForwardAndHandle(bind)
+            | ShouldInterceptResult::InterceptAndHandle(bind) => {
+                if pressed && bind.repeat {
+                    self.start_key_repeat(bind.clone(), event.key_code());
+                }
+                self.handle_bind(bind, pressed, time);
+            }
+            ShouldInterceptResult::Forward | ShouldInterceptResult::InterceptOnly => {}
         }
     }
 
@@ -784,6 +903,52 @@ impl State {
         {
             self.stop_key_repeat();
         }
+    }
+
+    /// Forget all held input and run the release actions of anything pending.
+    ///
+    /// This is used when the matching releases will never arrive, for example when a nested
+    /// window loses focus, or before changing VT or suspending.
+    pub(crate) fn release_held_inputs(&mut self, time: InputTime) {
+        self.stop_key_repeat();
+
+        let binds: Vec<Bind> = self
+            .clarion
+            .pending_release_binds
+            .drain()
+            .map(|(_, bind)| bind)
+            .chain(
+                self.clarion
+                    .pending_mouse_release_binds
+                    .drain()
+                    .map(|(_, bind)| bind),
+            )
+            .chain(
+                self.clarion
+                    .pending_tablet_release_binds
+                    .drain()
+                    .map(|(_, bind)| bind),
+            )
+            .collect();
+
+        if let Some(keyboard) = self.clarion.seat.get_keyboard() {
+            keyboard.release_source(self, KeyboardSource::MAIN);
+        }
+        self.clarion.suppressed_keys.clear();
+        self.clarion.suppressed_buttons.clear();
+
+        for bind in binds {
+            self.handle_bind(bind, false, time);
+        }
+    }
+
+    /// Cancel release-only binds whose presses were interrupted by new input.
+    ///
+    /// Binds with a press action always run their release action too, so they are kept.
+    fn cancel_interrupted_release_binds(&mut self) {
+        retain_press_binds(&mut self.clarion.pending_release_binds);
+        retain_press_binds(&mut self.clarion.pending_mouse_release_binds);
+        retain_press_binds(&mut self.clarion.pending_tablet_release_binds);
     }
 
     fn stop_key_repeat(&mut self) {
@@ -840,7 +1005,7 @@ impl State {
                     state.clarion.bind_repeat_timer = None;
                     return TimeoutAction::Drop;
                 }
-                state.handle_bind(bind.clone());
+                state.handle_bind(bind.clone(), true, InputTime::now());
                 TimeoutAction::ToDuration(repeat_duration)
             })
             .unwrap();
@@ -874,47 +1039,66 @@ impl State {
         self.clarion.queue_redraw_all();
     }
 
-    pub fn handle_bind(&mut self, bind: Bind) {
-        let Some(cooldown) = bind.cooldown else {
-            self.do_action(bind.action, bind.allow_when_locked);
+    pub fn handle_bind(&mut self, bind: Bind, pressed: bool, time: InputTime) {
+        let allowed_when_locked = bind_allowed_when_locked(&bind, pressed);
+        let allowed_during_screenshot = bind_allowed_during_screenshot(&bind, pressed);
+
+        // Check this first so that it doesn't trigger the cooldown.
+        if self.clarion.is_locked() && !allowed_when_locked {
+            return;
+        }
+        if self.clarion.screenshot_ui.is_open() && !allowed_during_screenshot {
+            return;
+        }
+
+        // The cooldown applies to the press action for press/press+release
+        // binds, and to the release action for release-only binds.
+        if pressed == bind.has_press() {
+            if let Some(cooldown) = bind.cooldown {
+                match self.clarion.bind_cooldown_timers.entry(bind.key) {
+                    // The bind is on cooldown.
+                    Entry::Occupied(_) => return,
+                    Entry::Vacant(entry) => {
+                        let timer = Timer::from_duration(cooldown);
+                        let token = self
+                            .clarion
+                            .event_loop
+                            .insert_source(timer, move |_, _, state| {
+                                if state
+                                    .clarion
+                                    .bind_cooldown_timers
+                                    .remove(&bind.key)
+                                    .is_none()
+                                {
+                                    error!("bind cooldown timer entry disappeared");
+                                }
+                                TimeoutAction::Drop
+                            })
+                            .unwrap();
+                        entry.insert(token);
+                    }
+                }
+            }
+        }
+
+        let Some(action) = bind.into_action(pressed) else {
             return;
         };
 
-        // Check this first so that it doesn't trigger the cooldown.
-        if self.clarion.is_locked()
-            && !(bind.allow_when_locked || allowed_when_locked(&bind.action))
-        {
-            return;
-        }
-
-        match self.clarion.bind_cooldown_timers.entry(bind.key) {
-            // The bind is on cooldown.
-            Entry::Occupied(_) => (),
-            Entry::Vacant(entry) => {
-                let timer = Timer::from_duration(cooldown);
-                let token = self
-                    .clarion
-                    .event_loop
-                    .insert_source(timer, move |_, _, state| {
-                        if state
-                            .clarion
-                            .bind_cooldown_timers
-                            .remove(&bind.key)
-                            .is_none()
-                        {
-                            error!("bind cooldown timer entry disappeared");
-                        }
-                        TimeoutAction::Drop
-                    })
-                    .unwrap();
-                entry.insert(token);
-
-                self.do_action(bind.action, bind.allow_when_locked);
-            }
-        }
+        self.do_action_with_time(action, allowed_when_locked, time);
     }
 
+    /// Run an action using the current time when the caller has no input timestamp.
     pub fn do_action(&mut self, action: Action, allow_when_locked: bool) {
+        self.do_action_with_time(action, allow_when_locked, InputTime::now());
+    }
+
+    pub fn do_action_with_time(
+        &mut self,
+        action: Action,
+        allow_when_locked: bool,
+        time: InputTime,
+    ) {
         if self.clarion.is_locked() && !(allow_when_locked || allowed_when_locked(&action)) {
             return;
         }
@@ -1039,7 +1223,11 @@ impl State {
         // through the same activation path used by xdg-activation and MRU.
         let mutate_id = match &action {
             Action::FullscreenWindowById(id)
+            | Action::SetWindowFullscreenById(id)
+            | Action::UnsetWindowFullscreenById(id)
             | Action::ToggleWindowedFullscreenById(id)
+            | Action::SetWindowedFullscreenById(id)
+            | Action::UnsetWindowedFullscreenById(id)
             | Action::ConsumeOrExpelWindowLeftById(id)
             | Action::ConsumeOrExpelWindowRightById(id)
             | Action::CenterWindowById(id)
@@ -1049,6 +1237,8 @@ impl State {
             | Action::SwitchPresetWindowHeightById(id)
             | Action::SwitchPresetWindowHeightBackById(id)
             | Action::MaximizeWindowToEdgesById(id)
+            | Action::SetWindowMaximizedToEdgesById(id)
+            | Action::UnsetWindowMaximizedToEdgesById(id)
             | Action::ToggleWindowFloatingById(id)
             | Action::MoveWindowToFloatingById(id)
             | Action::MoveWindowToTilingById(id) => Some(*id),
@@ -1082,22 +1272,40 @@ impl State {
                 self.clarion.stop_signal.stop()
             }
             Action::ChangeVt(vt) => {
-                self.stop_key_repeat();
-                self.backend.change_vt(vt);
-                // Changing VT may not deliver the key releases, so clear the state.
-                self.clarion.suppressed_keys.clear();
+                // Changing VT may not deliver the key releases, so treat the held binds as
+                // released while the session is still usable.
+                self.release_held_inputs(time);
+                self.backend.change_vt(vt as i32);
+            }
+            #[cfg(feature = "dbus")]
+            Action::GlobalShortcutActivateAction(action) => {
+                if let Some(shell) = self.clarion.gnome_shell.clone() {
+                    shell.activate_action(action, time, &mut self.clarion.activation_state);
+                }
+            }
+            #[cfg(feature = "dbus")]
+            Action::GlobalShortcutDeactivateAction(action) => {
+                if let Some(shell) = self.clarion.gnome_shell.clone() {
+                    shell.deactivate_action(action, time, &mut self.clarion.activation_state);
+                }
+            }
+            #[cfg(not(feature = "dbus"))]
+            Action::GlobalShortcutActivateAction(_) | Action::GlobalShortcutDeactivateAction(_) => {
             }
             Action::Suspend => {
-                self.stop_key_repeat();
+                // Suspend may not deliver the key releases, so treat the held binds as released
+                // before suspending.
+                self.release_held_inputs(time);
                 self.backend.suspend();
-                // Suspend may not deliver the key releases, so clear the state.
-                self.clarion.suppressed_keys.clear();
             }
             Action::PowerOffMonitors => {
-                self.clarion.deactivate_monitors(&mut self.backend);
+                // Prefer DPMS over clearing the CRTCs: the next input wakes the
+                // panels without a full KMS re-enable on the first frame, which
+                // is what made the first Dock animation after a blank hitch.
+                self.clarion.request_monitor_blank(true);
             }
             Action::PowerOnMonitors => {
-                self.clarion.activate_monitors(&mut self.backend);
+                self.clarion.request_monitor_blank(false);
             }
             Action::SetReducedMotion {
                 enabled,
@@ -1127,6 +1335,20 @@ impl State {
             }
             Action::DebugToggleDamage => {
                 self.clarion.debug_toggle_damage();
+            }
+            Action::ToggleTouchpad => {
+                self.clarion.touchpad_disabled_by_toggle =
+                    !self.clarion.touchpad_disabled_by_toggle;
+                let config = self.clarion.config.borrow();
+                for mut device in self.clarion.devices.iter().cloned() {
+                    if device.config_tap_finger_count() > 0 {
+                        apply_libinput_settings(
+                            &config.input,
+                            &mut device,
+                            self.clarion.touchpad_disabled_by_toggle,
+                        );
+                    }
+                }
             }
             Action::Spawn(command) => {
                 let (token, _) = self.clarion.activation_state.create_external_token(None);
@@ -1318,6 +1540,48 @@ impl State {
                     self.clarion.queue_redraw_all();
                 }
             }
+            Action::SetWindowFullscreen => {
+                let focus = self.clarion.layout.focus().map(|m| m.window.clone());
+                if let Some(window) = focus {
+                    self.clarion.layout.set_fullscreen(&window, true);
+                    // FIXME: granular
+                    self.clarion.queue_redraw_all();
+                }
+            }
+            Action::SetWindowFullscreenById(id) => {
+                let window = self
+                    .clarion
+                    .layout
+                    .windows()
+                    .find(|(_, m)| m.id().get() == id);
+                let window = window.map(|(_, m)| m.window.clone());
+                if let Some(window) = window {
+                    self.clarion.layout.set_fullscreen(&window, true);
+                    // FIXME: granular
+                    self.clarion.queue_redraw_all();
+                }
+            }
+            Action::UnsetWindowFullscreen => {
+                let focus = self.clarion.layout.focus().map(|m| m.window.clone());
+                if let Some(window) = focus {
+                    self.clarion.layout.set_fullscreen(&window, false);
+                    // FIXME: granular
+                    self.clarion.queue_redraw_all();
+                }
+            }
+            Action::UnsetWindowFullscreenById(id) => {
+                let window = self
+                    .clarion
+                    .layout
+                    .windows()
+                    .find(|(_, m)| m.id().get() == id);
+                let window = window.map(|(_, m)| m.window.clone());
+                if let Some(window) = window {
+                    self.clarion.layout.set_fullscreen(&window, false);
+                    // FIXME: granular
+                    self.clarion.queue_redraw_all();
+                }
+            }
             Action::ToggleWindowedFullscreen => {
                 let focus = self.clarion.layout.focus().map(|m| m.window.clone());
                 if let Some(window) = focus {
@@ -1339,6 +1603,48 @@ impl State {
                     self.clarion.queue_redraw_all();
                 }
             }
+            Action::SetWindowedFullscreen => {
+                let focus = self.clarion.layout.focus().map(|m| m.window.clone());
+                if let Some(window) = focus {
+                    self.clarion.layout.set_windowed_fullscreen(&window, true);
+                    // FIXME: granular
+                    self.clarion.queue_redraw_all();
+                }
+            }
+            Action::SetWindowedFullscreenById(id) => {
+                let window = self
+                    .clarion
+                    .layout
+                    .windows()
+                    .find(|(_, m)| m.id().get() == id);
+                let window = window.map(|(_, m)| m.window.clone());
+                if let Some(window) = window {
+                    self.clarion.layout.set_windowed_fullscreen(&window, true);
+                    // FIXME: granular
+                    self.clarion.queue_redraw_all();
+                }
+            }
+            Action::UnsetWindowedFullscreen => {
+                let focus = self.clarion.layout.focus().map(|m| m.window.clone());
+                if let Some(window) = focus {
+                    self.clarion.layout.set_windowed_fullscreen(&window, false);
+                    // FIXME: granular
+                    self.clarion.queue_redraw_all();
+                }
+            }
+            Action::UnsetWindowedFullscreenById(id) => {
+                let window = self
+                    .clarion
+                    .layout
+                    .windows()
+                    .find(|(_, m)| m.id().get() == id);
+                let window = window.map(|(_, m)| m.window.clone());
+                if let Some(window) = window {
+                    self.clarion.layout.set_windowed_fullscreen(&window, false);
+                    // FIXME: granular
+                    self.clarion.queue_redraw_all();
+                }
+            }
             Action::MinimizeWindow => {
                 let id = self.clarion.layout.focus().map(|mapped| mapped.id().get());
                 if let Some(id) = id {
@@ -1346,6 +1652,30 @@ impl State {
                 }
             }
             Action::MinimizeWindowById(id) => self.minimize_window_by_id(id),
+            Action::RestoreWindow(id, output) => {
+                let id = match id {
+                    Some(id) => self
+                        .clarion
+                        .layout
+                        .windows()
+                        .find(|(_, mapped)| mapped.id().get() == id)
+                        .map(|(_, mapped)| mapped.window.clone()),
+                    None => None,
+                };
+                let output = match output {
+                    Some(name) => self.clarion.output_by_name_match(&name).cloned(),
+                    None => None,
+                };
+                let id = id.or_else(|| {
+                    self.clarion
+                        .layout
+                        .last_minimized_window_for_output(output.as_ref())
+                });
+                if let Some(id) = id {
+                    self.clarion.layout.activate_window(&id);
+                    self.clarion.queue_redraw_all();
+                }
+            }
             Action::SetMinimizeTarget {
                 id,
                 target,
@@ -2254,6 +2584,48 @@ impl State {
                     self.clarion.queue_redraw_all();
                 }
             }
+            Action::SetWindowMaximizedToEdges => {
+                let focus = self.clarion.layout.focus().map(|m| m.window.clone());
+                if let Some(window) = focus {
+                    self.clarion.layout.set_maximized(&window, true);
+                    // FIXME: granular
+                    self.clarion.queue_redraw_all();
+                }
+            }
+            Action::SetWindowMaximizedToEdgesById(id) => {
+                let window = self
+                    .clarion
+                    .layout
+                    .windows()
+                    .find(|(_, m)| m.id().get() == id);
+                let window = window.map(|(_, m)| m.window.clone());
+                if let Some(window) = window {
+                    self.clarion.layout.set_maximized(&window, true);
+                    // FIXME: granular
+                    self.clarion.queue_redraw_all();
+                }
+            }
+            Action::UnsetWindowMaximizedToEdges => {
+                let focus = self.clarion.layout.focus().map(|m| m.window.clone());
+                if let Some(window) = focus {
+                    self.clarion.layout.set_maximized(&window, false);
+                    // FIXME: granular
+                    self.clarion.queue_redraw_all();
+                }
+            }
+            Action::UnsetWindowMaximizedToEdgesById(id) => {
+                let window = self
+                    .clarion
+                    .layout
+                    .windows()
+                    .find(|(_, m)| m.id().get() == id);
+                let window = window.map(|(_, m)| m.window.clone());
+                if let Some(window) = window {
+                    self.clarion.layout.set_maximized(&window, false);
+                    // FIXME: granular
+                    self.clarion.queue_redraw_all();
+                }
+            }
             Action::FocusMonitorLeft => {
                 if let Some(output) = self.clarion.output_left() {
                     self.clarion.layout.focus_output(&output);
@@ -2901,6 +3273,10 @@ impl State {
             Action::CloseOverview => {
                 self.overview_command(OverviewCommand::Close);
             }
+            Action::ToggleStageManager => {
+                self.clarion.layout.toggle_stage_manager();
+                self.clarion.queue_redraw_all();
+            }
             Action::ToggleWindowUrgent(id) => {
                 let window = self
                     .clarion
@@ -3199,7 +3575,7 @@ impl State {
                     &RelativeMotionEvent {
                         delta: event.delta(),
                         delta_unaccel: event.delta_unaccel(),
-                        utime: event.time(),
+                        time: event.time(),
                     },
                 );
 
@@ -3295,6 +3671,31 @@ impl State {
 
         let under = self.clarion.contents_under(new_pos);
 
+        // Stage Manager: reveal the left rail near the edge and track hover.
+        if let Some((output, pos_within_output)) = self.clarion.output_under(new_pos) {
+            let output = output.clone();
+            let before = self.clarion.stage_manager_ui.hovered(&output);
+            if self
+                .clarion
+                .stage_manager_pointer_moved(&output, pos_within_output)
+            {
+                self.clarion.queue_redraw_all();
+            }
+            let hovered = self.clarion.stage_manager_ui.hovered(&output);
+            if hovered != before {
+                let icon = if hovered.is_some() {
+                    CursorIcon::Pointer
+                } else {
+                    CursorIcon::Default
+                };
+                self.clarion
+                    .cursor_manager
+                    .set_cursor_image(CursorImageStatus::Named(icon));
+            }
+        } else if self.clarion.stage_manager_pointer_left() {
+            self.clarion.queue_redraw_all();
+        }
+
         // Handle confined pointer.
         if let Some((focus_surface, region)) = pointer_confined {
             let mut prevent = false;
@@ -3319,7 +3720,7 @@ impl State {
                     &RelativeMotionEvent {
                         delta: event.delta(),
                         delta_unaccel: event.delta_unaccel(),
-                        utime: event.time(),
+                        time: event.time(),
                     },
                 );
 
@@ -3339,7 +3740,7 @@ impl State {
             &MotionEvent {
                 location: new_pos,
                 serial,
-                time: event.time_msec(),
+                time: event.time(),
             },
         );
 
@@ -3349,7 +3750,7 @@ impl State {
             &RelativeMotionEvent {
                 delta: event.delta(),
                 delta_unaccel: event.delta_unaccel(),
-                utime: event.time(),
+                time: event.time(),
             },
         );
 
@@ -3427,7 +3828,7 @@ impl State {
             &MotionEvent {
                 location: pos,
                 serial,
-                time: event.time_msec(),
+                time: event.time(),
             },
         );
 
@@ -3483,10 +3884,13 @@ impl State {
             .seat
             .get_touch()
             .is_some_and(|touch| touch.is_grabbed());
-        let mut tablet_grabbed = false;
-        self.clarion.seat.tablet_seat().with_tools(|tools| {
-            tablet_grabbed = tools.values().any(|tool| tool.is_grabbed());
-        });
+        let tablet_grabbed = self
+            .clarion
+            .seat
+            .tablet_seat()
+            .get_tools()
+            .values()
+            .any(|tool| tool.is_grabbed());
         let allowed = pointer.current_focus().is_none()
             && !touch_grabbed
             && !tablet_grabbed
@@ -3495,17 +3899,56 @@ impl State {
                 .unwrap_or(true);
         let candidate = candidate.filter(|_| allowed);
         let corner = candidate.as_ref().map(|(_, corner)| *corner);
+        let output = candidate.as_ref().map(|(output, _)| output.clone());
         if !self.clarion.hot_corner_motion_entered(pos, candidate) {
             return;
         }
-        match corner.unwrap() {
-            HotCornerKind::TopRight => {
+        let Some(corner) = corner else {
+            return;
+        };
+        let action = output
+            .as_ref()
+            .map_or(
+                clarion_config::gestures::HotCornerAction::None,
+                |output| self.clarion.hot_corner_action(output, corner),
+            );
+        self.perform_hot_corner_action(action);
+    }
+
+    fn perform_hot_corner_action(
+        &mut self,
+        action: clarion_config::gestures::HotCornerAction,
+    ) {
+        use clarion_config::gestures::HotCornerAction;
+        match action {
+            HotCornerAction::None => {}
+            HotCornerAction::Overview => {
+                self.overview_command(OverviewCommand::Toggle);
+            }
+            HotCornerAction::Expo => {
                 self.overview_command(OverviewCommand::ToggleExpo);
             }
-            // The bottom-left corner must not open the settings center.
-            HotCornerKind::BottomLeft => {}
-            _ => {
-                self.overview_command(OverviewCommand::Toggle);
+            HotCornerAction::WindowSpread => {
+                self.overview_command(OverviewCommand::ToggleSpread);
+            }
+            HotCornerAction::Launcher => {
+                spawn(
+                    vec![String::from("clarion-shell-msg"), String::from("launcher")],
+                    None,
+                );
+            }
+            HotCornerAction::ControlCenter => {
+                spawn(
+                    vec![
+                        String::from("clarion-shell-msg"),
+                        String::from("control-center"),
+                    ],
+                    None,
+                );
+            }
+            HotCornerAction::Settings => {
+                let (token, _) = self.clarion.activation_state.create_external_token(None);
+                spawn(vec![settings_command()], Some(token.clone()));
             }
         }
     }
@@ -3535,7 +3978,7 @@ impl State {
         let Some(surface) = window.toplevel().map(|top| top.wl_surface().clone()) else {
             return;
         };
-        let time = get_monotonic_time().as_millis() as u32;
+        let time = crate::utils::input_time();
         if let Some(pointer) = self.clarion.seat.get_pointer() {
             let targets_window =
                 pointer.current_focus().as_ref().is_some_and(|focused| {
@@ -3569,11 +4012,13 @@ impl State {
                 touch.cancel(self);
             }
         }
-        let mut tools = Vec::new();
-        self.clarion
+        let tools: Vec<_> = self
+            .clarion
             .seat
             .tablet_seat()
-            .with_tools(|map| tools = map.values().cloned().collect());
+            .get_tools()
+            .into_values()
+            .collect();
         for tool in tools {
             let targets_window = tool
                 .with_grab(|_, grab| {
@@ -3603,7 +4048,7 @@ impl State {
     /// Call after capturing the visible frame and before changing overview mode.
     pub(crate) fn cancel_overview_grabs(&mut self) {
         self.cancel_layout_gestures();
-        let time = get_monotonic_time().as_millis() as u32;
+        let time = crate::utils::input_time();
         if let Some(pointer) = self.clarion.seat.get_pointer() {
             let compositor_grab = pointer
                 .with_grab(|_, grab| {
@@ -3630,10 +4075,13 @@ impl State {
                 touch.cancel(self);
             }
         }
-        let mut tools = Vec::new();
-        self.clarion.seat.tablet_seat().with_tools(|map| {
-            tools = map.values().cloned().collect();
-        });
+        let tools: Vec<_> = self
+            .clarion
+            .seat
+            .tablet_seat()
+            .get_tools()
+            .into_values()
+            .collect();
         for tool in tools {
             let compositor_grab = tool
                 .with_grab(|_, grab| {
@@ -3673,7 +4121,7 @@ impl State {
     /// A lock request owns input immediately, including the surface-wait phase.
     pub(crate) fn cancel_grabs_for_lock(&mut self) {
         self.cancel_layout_gestures();
-        let time = get_monotonic_time().as_millis() as u32;
+        let time = crate::utils::input_time();
         if let Some(pointer) = self.clarion.seat.get_pointer() {
             pointer.unset_grab(self, SERIAL_COUNTER.next_serial(), time);
         }
@@ -3682,10 +4130,13 @@ impl State {
                 touch.cancel(self);
             }
         }
-        let mut tools = Vec::new();
-        self.clarion.seat.tablet_seat().with_tools(|map| {
-            tools = map.values().cloned().collect();
-        });
+        let tools: Vec<_> = self
+            .clarion
+            .seat
+            .tablet_seat()
+            .get_tools()
+            .into_values()
+            .collect();
         for tool in tools {
             tool.unset_grab(self, SERIAL_COUNTER.next_serial(), time);
         }
@@ -3695,8 +4146,6 @@ impl State {
         let existing = self.clarion.layout.windows().find(|(_, m)| {
             crate::utils::with_toplevel_role(m.toplevel(), |role| {
                 role.app_id.as_deref() == Some("clarion-settings")
-                    || role.app_id.as_deref() == Some("rs.bxt.clarion.settings")
-                    || role.title.as_deref() == Some("Clarion Settings")
             })
         });
 
@@ -3711,7 +4160,7 @@ impl State {
             self.focus_window(&window);
         } else {
             let (token, _) = self.clarion.activation_state.create_external_token(None);
-            spawn(vec![String::from("clarion-settings")], Some(token.clone()));
+            spawn(vec![settings_command()], Some(token.clone()));
         }
     }
 
@@ -3728,6 +4177,17 @@ impl State {
 
         let mod_key = self.backend.mod_key(&self.clarion.config.borrow());
 
+        if ButtonState::Released == button_state {
+            if let Some(bind) = take_button_release_bind(
+                &mut self.clarion.pending_mouse_release_binds,
+                &mut self.clarion.suppressed_buttons,
+                button_code,
+            ) {
+                self.handle_bind(bind, false, event.time());
+                return;
+            }
+        }
+
         // Ignore release events for mouse clicks that triggered a bind.
         if self.clarion.suppressed_buttons.remove(&button_code) {
             return;
@@ -3738,6 +4198,8 @@ impl State {
         let mod_down = modifiers.contains(mod_key.to_modifiers());
 
         if ButtonState::Pressed == button_state {
+            self.cancel_interrupted_release_binds();
+
             // A new click/drag takes control from a coasting canvas before hit testing.
             if !self.clarion.is_locked() {
                 for ws in self.clarion.layout.workspaces_mut() {
@@ -3783,15 +4245,32 @@ impl State {
                 }
                 .and_then(|trigger| {
                     let config = self.clarion.config.borrow();
-                    let bindings =
-                        make_binds_iter(&config, &mut self.clarion.window_mru_ui, modifiers);
+                    let bindings = make_binds_iter(
+                        &config,
+                        &self.clarion.screenshot_ui,
+                        &mut self.clarion.window_mru_ui,
+                        modifiers,
+                    );
                     find_configured_bind(bindings, mod_key, trigger, mods)
                 })
                 .filter(|bind| {
-                    !self.clarion.screenshot_ui.is_open() || allowed_during_screenshot(&bind.action)
+                    !self.clarion.screenshot_ui.is_open()
+                        || bind_allowed_during_screenshot(bind, true)
                 }) {
                     self.clarion.suppressed_buttons.insert(button_code);
-                    self.handle_bind(bind.clone());
+                    if should_record_release_bind(
+                        &bind,
+                        self.clarion.is_locked(),
+                        self.clarion.screenshot_ui.is_open(),
+                        &self.clarion.bind_cooldown_timers,
+                    ) {
+                        self.clarion
+                            .pending_mouse_release_binds
+                            .insert(button_code, bind.clone());
+                    }
+                    if bind.has_press() {
+                        self.handle_bind(bind.clone(), true, event.time());
+                    }
                     return;
                 };
             }
@@ -3808,6 +4287,25 @@ impl State {
             }
 
             let is_overview_open = self.clarion.layout.is_overview_open();
+
+            // Stage Manager rail cards select a window instead of clicking
+            // through to whatever is underneath.
+            if !is_overview_open
+                && !pointer.is_grabbed()
+                && button == Some(MouseButton::Left)
+                && self.clarion.pointer_contents.layer.is_none()
+                && !self.clarion.is_locked()
+                && !self.clarion.screenshot_ui.is_open()
+            {
+                let location = pointer.current_location();
+                if let Some((output, position)) = self.clarion.output_under(location) {
+                    let output = output.clone();
+                    if self.clarion.stage_manager_click(&output, position) {
+                        self.clarion.suppressed_buttons.insert(button_code);
+                        return;
+                    }
+                }
+            }
 
             if self.clarion.layout.is_stage_open()
                 && !pointer.is_grabbed()
@@ -4085,13 +4583,15 @@ impl State {
                 button: button_code,
                 state: button_state,
                 serial,
-                time: event.time_msec(),
+                time: event.time(),
             },
         );
         pointer.frame(self);
     }
 
     fn on_pointer_axis<I: InputBackend>(&mut self, event: I::PointerAxisEvent) {
+        self.cancel_interrupted_release_binds();
+
         let pointer = &self.clarion.seat.get_pointer().unwrap();
 
         let source = event.source();
@@ -4104,10 +4604,44 @@ impl State {
         self.clarion.pointer_visibility = PointerVisibility::Visible;
         self.clarion.tablet_cursor_location = None;
 
-        let timestamp = Duration::from_micros(event.time());
+        let timestamp = Duration::from_micros(event.time().micros());
 
         let horizontal_amount_v120 = event.amount_v120(Axis::Horizontal);
         let vertical_amount_v120 = event.amount_v120(Axis::Vertical);
+
+        // An overflowing Stage Manager rail owns the wheel while the pointer
+        // rests over it, so the scroll never leaks to the window underneath.
+        if !self.clarion.is_locked()
+            && !self.clarion.screenshot_ui.is_open()
+            && !self.clarion.window_mru_ui.is_open()
+            && !self.clarion.exit_confirm_dialog.is_open()
+            && !pointer.is_grabbed()
+        {
+            if let Some((output, position)) = self.clarion.output_under(pointer.current_location())
+            {
+                let output = output.clone();
+                if self.clarion.stage_manager_ui.covers(&output, position)
+                    && self.clarion.stage_manager_ui.scrollable(&output)
+                {
+                    let delta = if source == AxisSource::Wheel {
+                        match vertical_amount_v120 {
+                            Some(amount) => f64::from(
+                                self.clarion.vertical_wheel_tracker.accumulate(amount),
+                            ) * self.clarion.stage_manager_ui.scroll_step(&output),
+                            // Some backends send only the pixel delta for a wheel.
+                            None => event.amount(Axis::Vertical).unwrap_or(0.) * 2.,
+                        }
+                    } else {
+                        event.amount(Axis::Vertical).unwrap_or(0.) * 2.
+                    };
+                    if delta != 0. {
+                        self.clarion.stage_manager_ui.scroll_by(&output, delta);
+                        self.clarion.queue_redraw(&output);
+                    }
+                    return;
+                }
+            }
+        }
 
         let is_overview_open = self.clarion.layout.is_overview_open();
 
@@ -4225,69 +4759,74 @@ impl State {
                 let horizontal = horizontal_amount_v120.unwrap_or(0.);
                 let ticks = self.clarion.horizontal_wheel_tracker.accumulate(horizontal);
                 if ticks != 0 {
-                    let (bind_left, bind_right) = if should_handle_in_overview
-                        && modifiers.is_empty()
-                    {
-                        let bind_left = Some(Bind {
-                            key: Key {
-                                trigger: Trigger::WheelScrollLeft,
-                                modifiers: Modifiers::empty(),
-                            },
-                            action: Action::FocusColumnLeftUnderMouse,
-                            repeat: true,
-                            cooldown: None,
-                            allow_when_locked: false,
-                            allow_inhibiting: false,
-                            hotkey_overlay_title: None,
-                        });
-                        let bind_right = Some(Bind {
-                            key: Key {
-                                trigger: Trigger::WheelScrollRight,
-                                modifiers: Modifiers::empty(),
-                            },
-                            action: Action::FocusColumnRightUnderMouse,
-                            repeat: true,
-                            cooldown: None,
-                            allow_when_locked: false,
-                            allow_inhibiting: false,
-                            hotkey_overlay_title: None,
-                        });
-                        (bind_left, bind_right)
-                    } else {
-                        let config = self.clarion.config.borrow();
-                        let bindings =
-                            make_binds_iter(&config, &mut self.clarion.window_mru_ui, modifiers);
-                        let bind_left = find_configured_bind(
-                            bindings.clone(),
-                            mod_key,
-                            Trigger::WheelScrollLeft,
-                            mods,
-                        )
-                        .filter(|bind| {
-                            !self.clarion.screenshot_ui.is_open()
-                                || allowed_during_screenshot(&bind.action)
-                        });
-                        let bind_right = find_configured_bind(
-                            bindings,
-                            mod_key,
-                            Trigger::WheelScrollRight,
-                            mods,
-                        )
-                        .filter(|bind| {
-                            !self.clarion.screenshot_ui.is_open()
-                                || allowed_during_screenshot(&bind.action)
-                        });
-                        (bind_left, bind_right)
-                    };
+                    let (bind_left, bind_right) =
+                        if should_handle_in_overview && modifiers.is_empty() {
+                            let bind_left = Some(Bind {
+                                key: Key {
+                                    trigger: Trigger::WheelScrollLeft,
+                                    modifiers: Modifiers::empty(),
+                                },
+                                action: BoundAction::Press(Action::FocusColumnLeftUnderMouse),
+                                repeat: true,
+                                pass_through: None,
+                                cooldown: None,
+                                allow_when_locked: false,
+                                allow_inhibiting: false,
+                                hotkey_overlay_title: None,
+                            });
+                            let bind_right = Some(Bind {
+                                key: Key {
+                                    trigger: Trigger::WheelScrollRight,
+                                    modifiers: Modifiers::empty(),
+                                },
+                                action: BoundAction::Press(Action::FocusColumnRightUnderMouse),
+                                repeat: true,
+                                pass_through: None,
+                                cooldown: None,
+                                allow_when_locked: false,
+                                allow_inhibiting: false,
+                                hotkey_overlay_title: None,
+                            });
+                            (bind_left, bind_right)
+                        } else {
+                            let config = self.clarion.config.borrow();
+                            let bindings = make_binds_iter(
+                                &config,
+                                &self.clarion.screenshot_ui,
+                                &mut self.clarion.window_mru_ui,
+                                modifiers,
+                            );
+                            let bind_left = find_configured_bind(
+                                bindings.clone(),
+                                mod_key,
+                                Trigger::WheelScrollLeft,
+                                mods,
+                            )
+                            .filter(|bind| {
+                                !self.clarion.screenshot_ui.is_open()
+                                    || bind_allowed_during_screenshot(bind, true)
+                            });
+                            let bind_right = find_configured_bind(
+                                bindings,
+                                mod_key,
+                                Trigger::WheelScrollRight,
+                                mods,
+                            )
+                            .filter(|bind| {
+                                !self.clarion.screenshot_ui.is_open()
+                                    || bind_allowed_during_screenshot(bind, true)
+                            });
+                            (bind_left, bind_right)
+                        };
 
                     if let Some(right) = bind_right {
                         for _ in 0..ticks {
-                            self.handle_bind(right.clone());
+                            self.handle_bind(right.clone(), true, event.time());
                         }
                     }
                     if let Some(left) = bind_left {
                         for _ in ticks..0 {
-                            self.handle_bind(left.clone());
+                            self.handle_bind(left.clone(), true, event.time());
                         }
                     }
                 }
@@ -4302,8 +4841,9 @@ impl State {
                                 trigger: Trigger::WheelScrollUp,
                                 modifiers: Modifiers::empty(),
                             },
-                            action: Action::FocusWorkspaceUpUnderMouse,
+                            action: BoundAction::Press(Action::FocusWorkspaceUpUnderMouse),
                             repeat: true,
+                            pass_through: None,
                             cooldown: Some(Duration::from_millis(50)),
                             allow_when_locked: false,
                             allow_inhibiting: false,
@@ -4314,8 +4854,9 @@ impl State {
                                 trigger: Trigger::WheelScrollDown,
                                 modifiers: Modifiers::empty(),
                             },
-                            action: Action::FocusWorkspaceDownUnderMouse,
+                            action: BoundAction::Press(Action::FocusWorkspaceDownUnderMouse),
                             repeat: true,
+                            pass_through: None,
                             cooldown: Some(Duration::from_millis(50)),
                             allow_when_locked: false,
                             allow_inhibiting: false,
@@ -4328,8 +4869,9 @@ impl State {
                                 trigger: Trigger::WheelScrollUp,
                                 modifiers: Modifiers::empty(),
                             },
-                            action: Action::FocusColumnLeftUnderMouse,
+                            action: BoundAction::Press(Action::FocusColumnLeftUnderMouse),
                             repeat: true,
+                            pass_through: None,
                             cooldown: Some(Duration::from_millis(50)),
                             allow_when_locked: false,
                             allow_inhibiting: false,
@@ -4340,8 +4882,9 @@ impl State {
                                 trigger: Trigger::WheelScrollDown,
                                 modifiers: Modifiers::empty(),
                             },
-                            action: Action::FocusColumnRightUnderMouse,
+                            action: BoundAction::Press(Action::FocusColumnRightUnderMouse),
                             repeat: true,
+                            pass_through: None,
                             cooldown: Some(Duration::from_millis(50)),
                             allow_when_locked: false,
                             allow_inhibiting: false,
@@ -4350,8 +4893,12 @@ impl State {
                         (bind_up, bind_down)
                     } else {
                         let config = self.clarion.config.borrow();
-                        let bindings =
-                            make_binds_iter(&config, &mut self.clarion.window_mru_ui, modifiers);
+                        let bindings = make_binds_iter(
+                            &config,
+                            &self.clarion.screenshot_ui,
+                            &mut self.clarion.window_mru_ui,
+                            modifiers,
+                        );
                         let bind_up = find_configured_bind(
                             bindings.clone(),
                             mod_key,
@@ -4360,25 +4907,25 @@ impl State {
                         )
                         .filter(|bind| {
                             !self.clarion.screenshot_ui.is_open()
-                                || allowed_during_screenshot(&bind.action)
+                                || bind_allowed_during_screenshot(bind, true)
                         });
                         let bind_down =
                             find_configured_bind(bindings, mod_key, Trigger::WheelScrollDown, mods)
                                 .filter(|bind| {
                                     !self.clarion.screenshot_ui.is_open()
-                                        || allowed_during_screenshot(&bind.action)
+                                        || bind_allowed_during_screenshot(bind, true)
                                 });
                         (bind_up, bind_down)
                     };
 
                     if let Some(down) = bind_down {
                         for _ in 0..ticks {
-                            self.handle_bind(down.clone());
+                            self.handle_bind(down.clone(), true, event.time());
                         }
                     }
                     if let Some(up) = bind_up {
                         for _ in ticks..0 {
-                            self.handle_bind(up.clone());
+                            self.handle_bind(up.clone(), true, event.time());
                         }
                     }
                 }
@@ -4508,8 +5055,12 @@ impl State {
                     .accumulate(horizontal);
                 if ticks != 0 {
                     let config = self.clarion.config.borrow();
-                    let bindings =
-                        make_binds_iter(&config, &mut self.clarion.window_mru_ui, modifiers);
+                    let bindings = make_binds_iter(
+                        &config,
+                        &self.clarion.screenshot_ui,
+                        &mut self.clarion.window_mru_ui,
+                        modifiers,
+                    );
                     let bind_left = find_configured_bind(
                         bindings.clone(),
                         mod_key,
@@ -4518,24 +5069,24 @@ impl State {
                     )
                     .filter(|bind| {
                         !self.clarion.screenshot_ui.is_open()
-                            || allowed_during_screenshot(&bind.action)
+                            || bind_allowed_during_screenshot(bind, true)
                     });
                     let bind_right =
                         find_configured_bind(bindings, mod_key, Trigger::TouchpadScrollRight, mods)
                             .filter(|bind| {
                                 !self.clarion.screenshot_ui.is_open()
-                                    || allowed_during_screenshot(&bind.action)
+                                    || bind_allowed_during_screenshot(bind, true)
                             });
                     drop(config);
 
                     if let Some(right) = bind_right {
                         for _ in 0..ticks {
-                            self.handle_bind(right.clone());
+                            self.handle_bind(right.clone(), true, event.time());
                         }
                     }
                     if let Some(left) = bind_left {
                         for _ in ticks..0 {
-                            self.handle_bind(left.clone());
+                            self.handle_bind(left.clone(), true, event.time());
                         }
                     }
                 }
@@ -4546,8 +5097,12 @@ impl State {
                     .accumulate(vertical);
                 if ticks != 0 {
                     let config = self.clarion.config.borrow();
-                    let bindings =
-                        make_binds_iter(&config, &mut self.clarion.window_mru_ui, modifiers);
+                    let bindings = make_binds_iter(
+                        &config,
+                        &self.clarion.screenshot_ui,
+                        &mut self.clarion.window_mru_ui,
+                        modifiers,
+                    );
                     let bind_up = find_configured_bind(
                         bindings.clone(),
                         mod_key,
@@ -4556,24 +5111,24 @@ impl State {
                     )
                     .filter(|bind| {
                         !self.clarion.screenshot_ui.is_open()
-                            || allowed_during_screenshot(&bind.action)
+                            || bind_allowed_during_screenshot(bind, true)
                     });
                     let bind_down =
                         find_configured_bind(bindings, mod_key, Trigger::TouchpadScrollDown, mods)
                             .filter(|bind| {
                                 !self.clarion.screenshot_ui.is_open()
-                                    || allowed_during_screenshot(&bind.action)
+                                    || bind_allowed_during_screenshot(bind, true)
                             });
                     drop(config);
 
                     if let Some(down) = bind_down {
                         for _ in 0..ticks {
-                            self.handle_bind(down.clone());
+                            self.handle_bind(down.clone(), true, event.time());
                         }
                     }
                     if let Some(up) = bind_up {
                         for _ in ticks..0 {
-                            self.handle_bind(up.clone());
+                            self.handle_bind(up.clone(), true, event.time());
                         }
                     }
                 }
@@ -4626,7 +5181,7 @@ impl State {
         let horizontal_amount_v120 = horizontal_amount_v120.map(|x| x * horizontal_factor);
         let vertical_amount_v120 = vertical_amount_v120.map(|x| x * vertical_factor);
 
-        let mut frame = AxisFrame::new(event.time_msec()).source(source);
+        let mut frame = AxisFrame::new(event.time()).source(source);
         if horizontal_amount != 0.0 {
             frame = frame
                 .relative_direction(Axis::Horizontal, event.relative_direction(Axis::Horizontal));
@@ -4689,7 +5244,7 @@ impl State {
         let tablet_seat = self.clarion.seat.tablet_seat();
         let tool = tablet_seat.get_tool(&event.tool());
         if let Some(tool) = tool {
-            let time = event.time_msec();
+            let time = event.time();
 
             let frame = tablet::tool::AxisFrame {
                 pressure: event.pressure_has_changed().then(|| event.pressure()),
@@ -4733,10 +5288,12 @@ impl State {
         let tip_state = event.tip_state();
 
         let serial = SERIAL_COUNTER.next_serial();
-        let time = event.time_msec();
+        let time = event.time();
 
         match tip_state {
             TabletToolTipState::Down => {
+                self.cancel_interrupted_release_binds();
+
                 if let Some(pos) = self.clarion.tablet_cursor_location {
                     let under = self.clarion.contents_under(pos);
 
@@ -4816,7 +5373,7 @@ impl State {
                                 location: pos,
                             };
                             let start_data = AnyStartData::TabletTool(start_data);
-                            let start_timestamp = Duration::from_micros(event.time());
+                            let start_timestamp = Duration::from_micros(event.time().micros());
                             let grab = TouchOverviewGrab::new(
                                 start_data,
                                 start_timestamp,
@@ -4899,7 +5456,7 @@ impl State {
         let tablet = tablet_seat.get_tablet(&TabletDescriptor::from(&event.device()));
         if let Some(tablet) = tablet {
             let serial = SERIAL_COUNTER.next_serial();
-            let time = event.time_msec();
+            let time = event.time();
 
             match event.state() {
                 ProximityState::In => {
@@ -4966,8 +5523,23 @@ impl State {
         if let Some(tool) = tool {
             let button = event.button();
 
+            if event.button_state() == ButtonState::Released {
+                if let Some(bind) = take_button_release_bind(
+                    &mut self.clarion.pending_tablet_release_binds,
+                    &mut self.clarion.suppressed_buttons,
+                    button,
+                ) {
+                    self.handle_bind(bind, false, event.time());
+                    return;
+                }
+            }
+
             if self.clarion.suppressed_buttons.remove(&button) {
                 return;
+            }
+
+            if event.button_state() == ButtonState::Pressed {
+                self.cancel_interrupted_release_binds();
             }
 
             let trigger = match button {
@@ -4995,18 +5567,30 @@ impl State {
                         }
                         .filter(|bind| {
                             !self.clarion.screenshot_ui.is_open()
-                                || allowed_during_screenshot(&bind.action)
+                                || bind_allowed_during_screenshot(bind, true)
                         });
                         if let Some(bind) = bind {
                             self.clarion.suppressed_buttons.insert(button);
-                            self.handle_bind(bind.clone());
+                            if should_record_release_bind(
+                                &bind,
+                                self.clarion.is_locked(),
+                                self.clarion.screenshot_ui.is_open(),
+                                &self.clarion.bind_cooldown_timers,
+                            ) {
+                                self.clarion
+                                    .pending_tablet_release_binds
+                                    .insert(button, bind.clone());
+                            }
+                            if bind.has_press() {
+                                self.handle_bind(bind.clone(), true, event.time());
+                            }
                             return;
                         }
                     }
                 }
             }
 
-            let time = event.time_msec();
+            let time = event.time();
 
             tool.button(
                 self,
@@ -5023,6 +5607,8 @@ impl State {
     }
 
     fn on_gesture_swipe_begin<I: InputBackend>(&mut self, event: I::GestureSwipeBeginEvent) {
+        self.cancel_interrupted_release_binds();
+
         if self.clarion.window_mru_ui.is_open()
             || self.clarion.screenshot_ui.is_open()
             || self.clarion.is_locked()
@@ -5062,7 +5648,7 @@ impl State {
             self,
             &GestureSwipeBeginEvent {
                 serial,
-                time: event.time_msec(),
+                time: event.time(),
                 fingers: event.fingers(),
             },
         );
@@ -5164,7 +5750,7 @@ impl State {
             }
         }
 
-        let timestamp = Duration::from_micros(event.time());
+        let timestamp = Duration::from_micros(event.time().micros());
 
         let mut handled = false;
         let res = self
@@ -5210,7 +5796,7 @@ impl State {
         pointer.gesture_swipe_update(
             self,
             &GestureSwipeUpdateEvent {
-                time: event.time_msec(),
+                time: event.time(),
                 delta: event.delta(),
             },
         );
@@ -5266,13 +5852,15 @@ impl State {
             self,
             &GestureSwipeEndEvent {
                 serial,
-                time: event.time_msec(),
+                time: event.time(),
                 cancelled: event.cancelled(),
             },
         );
     }
 
     fn on_gesture_pinch_begin<I: InputBackend>(&mut self, event: I::GesturePinchBeginEvent) {
+        self.cancel_interrupted_release_binds();
+
         self.clarion.launcher_pinch = launcher_gesture::LauncherPinch::begin(
             event.fingers(),
             self.shell_launcher_available(),
@@ -5291,7 +5879,7 @@ impl State {
             self,
             &GesturePinchBeginEvent {
                 serial,
-                time: event.time_msec(),
+                time: event.time(),
                 fingers: event.fingers(),
             },
         );
@@ -5309,12 +5897,34 @@ impl State {
             pointer.frame(self);
         }
 
+        let input_sensitivity = self
+            .clarion
+            .config
+            .borrow()
+            .input
+            .touchpad
+            .pinch_sensitivity
+            .map(|x| x.0)
+            .unwrap_or(1.);
+        let window_sensitivity = pointer
+            .current_focus()
+            .map(|focused| self.clarion.find_root_shell_surface(&focused))
+            .and_then(|root| {
+                self.clarion
+                    .layout
+                    .find_window_and_output(&root)
+                    .map(|(window, _)| window)
+            })
+            .and_then(|window| window.rules().pinch_sensitivity)
+            .unwrap_or(1.);
+        let sensitivity = input_sensitivity * window_sensitivity;
+
         pointer.gesture_pinch_update(
             self,
             &GesturePinchUpdateEvent {
-                time: event.time_msec(),
+                time: event.time(),
                 delta: event.delta(),
-                scale: event.scale(),
+                scale: event.scale().powf(sensitivity),
                 rotation: event.rotation(),
             },
         );
@@ -5323,9 +5933,10 @@ impl State {
     fn on_gesture_pinch_end<I: InputBackend>(&mut self, event: I::GesturePinchEndEvent) {
         if let Some(pinch) = self.clarion.launcher_pinch.take() {
             if pinch.finish(event.cancelled(), self.shell_launcher_available()) {
-                self.do_action(
+                self.do_action_with_time(
                     Action::Spawn(vec!["clarion-shell-msg".into(), "launcher".into()]),
                     false,
+                    event.time(),
                 );
             }
             return;
@@ -5341,13 +5952,15 @@ impl State {
             self,
             &GesturePinchEndEvent {
                 serial,
-                time: event.time_msec(),
+                time: event.time(),
                 cancelled: event.cancelled(),
             },
         );
     }
 
     fn on_gesture_hold_begin<I: InputBackend>(&mut self, event: I::GestureHoldBeginEvent) {
+        self.cancel_interrupted_release_binds();
+
         let serial = SERIAL_COUNTER.next_serial();
         let pointer = self.clarion.seat.get_pointer().unwrap();
 
@@ -5359,7 +5972,7 @@ impl State {
             self,
             &GestureHoldBeginEvent {
                 serial,
-                time: event.time_msec(),
+                time: event.time(),
                 fingers: event.fingers(),
             },
         );
@@ -5377,7 +5990,7 @@ impl State {
             self,
             &GestureHoldEndEvent {
                 serial,
-                time: event.time_msec(),
+                time: event.time(),
                 cancelled: event.cancelled(),
             },
         );
@@ -5418,6 +6031,8 @@ impl State {
             return;
         };
         let slot = evt.slot();
+
+        self.cancel_interrupted_release_binds();
 
         let serial = SERIAL_COUNTER.next_serial();
 
@@ -5496,7 +6111,7 @@ impl State {
                     location: pos,
                 };
                 let start_data = AnyStartData::Touch(start_data);
-                let start_timestamp = Duration::from_micros(evt.time());
+                let start_timestamp = Duration::from_micros(evt.time().micros());
                 let grab = TouchOverviewGrab::new(
                     start_data,
                     start_timestamp,
@@ -5543,7 +6158,7 @@ impl State {
                 slot,
                 location: pos,
                 serial,
-                time: evt.time_msec(),
+                time: evt.time(),
             },
         );
 
@@ -5570,7 +6185,7 @@ impl State {
             &UpEvent {
                 slot,
                 serial,
-                time: evt.time_msec(),
+                time: evt.time(),
             },
         )
     }
@@ -5602,7 +6217,7 @@ impl State {
             &TouchMotionEvent {
                 slot,
                 location: pos,
-                time: evt.time_msec(),
+                time: evt.time(),
             },
         );
 
@@ -5647,7 +6262,7 @@ impl State {
         };
 
         if let Some(action) = action {
-            self.do_action(action, true);
+            self.do_action_with_time(action, true, evt.time());
         }
     }
 
@@ -5694,8 +6309,12 @@ fn launcher_key_bind(raw: Option<Keysym>, modifiers: Modifiers) -> Option<Bind> 
             trigger: Trigger::Keysym(Keysym::F4),
             modifiers: Modifiers::empty(),
         },
-        action: Action::Spawn(vec!["clarion-shell-msg".into(), "launcher".into()]),
+        action: BoundAction::Press(Action::Spawn(vec![
+            "clarion-shell-msg".into(),
+            "launcher".into(),
+        ])),
         repeat: false,
+        pass_through: None,
         cooldown: None,
         allow_when_locked: false,
         allow_inhibiting: true,
@@ -5723,92 +6342,173 @@ fn is_macos_desktop_shortcut(raw: Option<Keysym>, mods: ModifiersState) -> bool 
     }
 }
 
+#[derive(Debug)]
+enum ShouldInterceptResult {
+    /// Forward the event to the focused client.
+    Forward,
+    /// Forward the event to the focused client, and handle the given bind.
+    ForwardAndHandle(Bind),
+    /// Do not forward the event, and handle the given bind.
+    InterceptAndHandle(Bind),
+    /// Do not forward the event, and do nothing else.
+    InterceptOnly,
+}
+
+fn bind_intercept_result(bind: Option<Bind>, forward: bool) -> ShouldInterceptResult {
+    match (bind, forward) {
+        (Some(bind), true) => ShouldInterceptResult::ForwardAndHandle(bind),
+        (Some(bind), false) => ShouldInterceptResult::InterceptAndHandle(bind),
+        (None, true) => ShouldInterceptResult::Forward,
+        (None, false) => ShouldInterceptResult::InterceptOnly,
+    }
+}
+
+fn released_key_intercept_result(
+    suppressed_keys: &mut HashSet<Keycode>,
+    pending_release_binds: &mut HashMap<Keycode, Bind>,
+    key_code: Keycode,
+) -> ShouldInterceptResult {
+    let bind = pending_release_binds.remove(&key_code);
+    let suppressed = suppressed_keys.remove(&key_code);
+    bind_intercept_result(bind, !suppressed)
+}
+
+fn retain_press_binds<K>(binds: &mut HashMap<K, Bind>) {
+    binds.retain(|_, bind| bind.has_press());
+}
+
+fn take_button_release_bind(
+    pending: &mut HashMap<u32, Bind>,
+    suppressed: &mut HashSet<u32>,
+    button: u32,
+) -> Option<Bind> {
+    let bind = pending.remove(&button)?;
+    suppressed.remove(&button);
+    Some(bind)
+}
+
+fn is_bind_on_cooldown(bind: &Bind, cooldown_timers: &HashMap<Key, RegistrationToken>) -> bool {
+    bind.cooldown.is_some() && cooldown_timers.contains_key(&bind.key)
+}
+
+fn should_record_release_bind(
+    bind: &Bind,
+    is_locked: bool,
+    is_in_screenshot: bool,
+    cooldown_timers: &HashMap<Key, RegistrationToken>,
+) -> bool {
+    if bind.has_press() && is_bind_on_cooldown(bind, cooldown_timers) {
+        return false;
+    }
+
+    bind.has_release()
+        && (!is_locked || bind_allowed_when_locked(bind, true))
+        && (!is_in_screenshot || bind_allowed_during_screenshot(bind, true))
+}
+
 /// Check whether the key should be intercepted and mark intercepted
 /// pressed keys as `suppressed`, thus preventing `releases` corresponding
 /// to them from being delivered.
 #[allow(clippy::too_many_arguments)]
 fn should_intercept_key<'a>(
     suppressed_keys: &mut HashSet<Keycode>,
+    pending_release_binds: &mut HashMap<Keycode, Bind>,
+    cooldown_timers: &HashMap<Key, RegistrationToken>,
     bindings: impl IntoIterator<Item = &'a Bind>,
     mod_key: ModKey,
     key_code: Keycode,
     modified: Keysym,
     raw: Option<Keysym>,
+    raw_ascii: Option<Keysym>,
     pressed: bool,
     mods: ModifiersState,
-    screenshot_ui: &ScreenshotUi,
+    is_in_screenshot: bool,
     disable_power_key_handling: bool,
     is_inhibiting_shortcuts: bool,
-) -> FilterResult<Option<Bind>> {
-    // Actions are only triggered on presses, release of the key
-    // shouldn't try to intercept anything unless we have marked
-    // the key to suppress.
-    if !pressed && !suppressed_keys.contains(&key_code) {
-        return FilterResult::Forward;
+    is_locked: bool,
+) -> ShouldInterceptResult {
+    // A release never runs a press action. Its result depends only on the
+    // bind recorded when the key was pressed and whether that press was
+    // suppressed.
+    if !pressed {
+        return released_key_intercept_result(suppressed_keys, pending_release_binds, key_code);
     }
 
-    let mut final_bind = find_bind(
+    let final_bind = find_bind(
         bindings,
         mod_key,
         modified,
         raw,
+        raw_ascii,
         mods,
         disable_power_key_handling,
     );
 
-    // Allow only a subset of compositor actions while the screenshot UI is open, since the user
-    // cannot see the screen.
-    if screenshot_ui.is_open() {
-        let mut use_screenshot_ui_action = true;
+    let Some(bind) = final_bind else {
+        return ShouldInterceptResult::Forward;
+    };
 
-        if let Some(bind) = &final_bind {
-            if allowed_during_screenshot(&bind.action) {
-                use_screenshot_ui_action = false;
-            }
-        }
+    if is_inhibiting_shortcuts && bind.allow_inhibiting {
+        return ShouldInterceptResult::Forward;
+    }
 
-        if use_screenshot_ui_action {
-            if let Some(raw) = raw {
-                final_bind = screenshot_ui.action(raw, mods).map(|action| Bind {
-                    key: Key {
-                        trigger: Trigger::Keysym(raw),
-                        // Not entirely correct but it doesn't matter in how we currently use it.
-                        modifiers: Modifiers::empty(),
-                    },
-                    action,
-                    repeat: true,
-                    cooldown: None,
-                    allow_when_locked: false,
-                    // The screenshot UI owns the focus anyway, so this doesn't really matter.
-                    // But logically, nothing can inhibit its actions. Only opening it can be
-                    // inhibited.
-                    allow_inhibiting: false,
-                    hotkey_overlay_title: None,
-                });
+    // If a bind is not allowed while locked, forward the key so it can still
+    // type on the lock screen. The action itself is also checked in
+    // handle_bind(), but forwarding here prevents the key from being swallowed.
+    if is_locked && !bind_allowed_when_locked(&bind, true) {
+        return ShouldInterceptResult::Forward;
+    }
+
+    // Release-only binds pass through by default so that bindings like
+    // `Ctrl+Alt` do not break application shortcuts.
+    let forward = bind.pass_through.unwrap_or(!bind.has_press());
+    if !forward {
+        suppressed_keys.insert(key_code);
+    }
+
+    if should_record_release_bind(&bind, is_locked, is_in_screenshot, cooldown_timers) {
+        pending_release_binds.insert(key_code, bind.clone());
+    }
+
+    let run_press_action = bind.has_press() && !is_bind_on_cooldown(&bind, cooldown_timers);
+    bind_intercept_result(run_press_action.then_some(bind), forward)
+}
+
+/// Returns the raw level-0 keysym in the current layout, plus an ASCII fallback from another
+/// layout for bind matching.
+///
+/// The raw keysym is also used by interfaces that work on physical keys rather than the modified
+/// keysym, such as the screenshot UI and the hardcoded overview/launcher binds, so it must not be
+/// filtered when it equals the modified keysym.
+fn raw_key_symbols(
+    keysym: &KeysymHandle<'_>,
+    key_code: Keycode,
+) -> (Option<Keysym>, Option<Keysym>) {
+    let xkb = keysym.xkb();
+    let xkb = xkb.lock().unwrap();
+
+    // SAFETY: xkb_state does not outlive xkb.
+    let current_layout = unsafe { Layout(xkb.state().key_get_layout(key_code)) };
+    let raw_sym = |layout| {
+        let syms = xkb.raw_syms_for_key_in_layout(key_code, layout);
+        (syms.len() == 1).then(|| syms[0])
+    };
+    let is_ascii = |keysym: Keysym| keysym.key_char().is_some_and(|key| key.is_ascii_graphic());
+
+    let raw = raw_sym(current_layout);
+    let mut raw_ascii = None;
+    if !raw.is_some_and(is_ascii) {
+        for other in xkb.layouts().filter(|layout| *layout != current_layout) {
+            if let Some(sym) = raw_sym(other) {
+                if is_ascii(sym) {
+                    raw_ascii = Some(sym);
+                    break;
+                }
             }
         }
     }
 
-    match (final_bind, pressed) {
-        (Some(bind), true) => {
-            if is_inhibiting_shortcuts && bind.allow_inhibiting {
-                FilterResult::Forward
-            } else {
-                suppressed_keys.insert(key_code);
-                FilterResult::Intercept(Some(bind))
-            }
-        }
-        (_, false) => {
-            // By this point, we know that the key was suppressed on press. Even if we're inhibiting
-            // shortcuts, we should still suppress the release.
-            // But we don't need to check for shortcuts inhibition here, because
-            // if it was inhibited on press (forwarded to the client), it wouldn't be suppressed,
-            // so the release would already have been forwarded at the start of this function.
-            suppressed_keys.remove(&key_code);
-            FilterResult::Intercept(None)
-        }
-        (None, true) => FilterResult::Forward,
-    }
+    (raw, raw_ascii)
 }
 
 fn find_bind<'a>(
@@ -5816,6 +6516,7 @@ fn find_bind<'a>(
     mod_key: ModKey,
     modified: Keysym,
     raw: Option<Keysym>,
+    raw_ascii: Option<Keysym>,
     mods: ModifiersState,
     disable_power_key_handling: bool,
 ) -> Option<Bind> {
@@ -5825,7 +6526,7 @@ fn find_bind<'a>(
     #[allow(non_upper_case_globals)] // wat
     let hardcoded_action = match modified.raw() {
         modified @ KEY_XF86Switch_VT_1..=KEY_XF86Switch_VT_12 => {
-            let vt = (modified - KEY_XF86Switch_VT_1 + 1) as i32;
+            let vt = (modified - KEY_XF86Switch_VT_1 + 1) as u8;
             Some(Action::ChangeVt(vt))
         }
         KEY_XF86PowerOff if !disable_power_key_handling => Some(Action::Suspend),
@@ -5839,8 +6540,10 @@ fn find_bind<'a>(
                 trigger: Trigger::Keysym(modified),
                 modifiers: Modifiers::empty(),
             },
-            action,
-            repeat: true,
+            action: BoundAction::Press(action),
+            // Repeating VT switches and power off does not make sense.
+            repeat: false,
+            pass_through: None,
             cooldown: None,
             allow_when_locked: false,
             // In a worst-case scenario, the user has no way to unlock the compositor and a
@@ -5853,8 +6556,21 @@ fn find_bind<'a>(
         });
     }
 
-    let trigger = Trigger::Keysym(raw?);
-    find_configured_bind(bindings, mod_key, trigger, mods)
+    // Prefer the keysym actually produced by the current modifiers. This keeps
+    // binds like Mod+odiaeresis from falling back to the raw ASCII key, and
+    // handles shifted non-ASCII keys correctly. Only then try the raw fallback.
+    let bindings: Vec<_> = bindings.into_iter().collect();
+    for key in [Some(modified), raw, raw_ascii].into_iter().flatten() {
+        if let Some(bind) = find_configured_bind(
+            bindings.iter().copied(),
+            mod_key,
+            Trigger::Keysym(key),
+            mods,
+        ) {
+            return Some(bind);
+        }
+    }
+    None
 }
 
 fn find_configured_bind<'a>(
@@ -5872,7 +6588,32 @@ fn find_configured_bind<'a>(
     }
 
     for bind in bindings {
-        if bind.key.trigger != trigger {
+        let bind_trigger = bind.key.trigger;
+
+        if bind_trigger.is_generic_modifier() {
+            let Trigger::Keysym(keysym) = trigger else {
+                continue;
+            };
+
+            // Generic modifier binds can be hit in any press order. The
+            // pressed key only has to be one of the bind's modifiers.
+            let mut raw_mods = Trigger::Keysym(keysym).implied_modifier();
+            if mod_key.matches_keysym(keysym) {
+                raw_mods |= Modifiers::COMPOSITOR;
+            }
+            if raw_mods.is_empty() || !bind.key.modifiers.intersects(raw_mods) {
+                continue;
+            }
+
+            // A bind whose trigger is the compositor mod or the compositor
+            // mod itself must still require that mod to be held.
+            if (bind_trigger == Trigger::CompositorMod
+                || bind_trigger == Trigger::Modifier(mod_key))
+                && !modifiers.contains(mod_key.to_modifiers())
+            {
+                continue;
+            }
+        } else if !trigger_matches(bind_trigger, trigger, mod_key) {
             continue;
         }
 
@@ -5889,6 +6630,15 @@ fn find_configured_bind<'a>(
     }
 
     None
+}
+
+fn trigger_matches(bind_trigger: Trigger, pressed: Trigger, mod_key: ModKey) -> bool {
+    match (bind_trigger, pressed) {
+        (a, b) if a == b => true,
+        (Trigger::CompositorMod, Trigger::Keysym(keysym)) => mod_key.matches_keysym(keysym),
+        (Trigger::Modifier(modifier), Trigger::Keysym(keysym)) => modifier.matches_keysym(keysym),
+        _ => false,
+    }
 }
 
 fn find_configured_switch_action(
@@ -6003,6 +6753,39 @@ fn should_reset_pointer_inactivity_timer<I: InputBackend>(event: &InputEvent<I>)
     )
 }
 
+fn bind_allowed_when_locked(bind: &Bind, pressed: bool) -> bool {
+    if bind.allow_when_locked {
+        return true;
+    }
+
+    match &bind.action {
+        BoundAction::Press(action) | BoundAction::Release(action) => allowed_when_locked(action),
+        BoundAction::Both { press, release } => {
+            if pressed {
+                allowed_when_locked(press) && allowed_when_locked(release)
+            } else {
+                // The press ran, so the release must run too.
+                true
+            }
+        }
+    }
+}
+
+fn bind_allowed_during_screenshot(bind: &Bind, pressed: bool) -> bool {
+    match &bind.action {
+        BoundAction::Press(action) | BoundAction::Release(action) => {
+            allowed_during_screenshot(action)
+        }
+        BoundAction::Both { press, release } => {
+            if pressed {
+                allowed_during_screenshot(press) && allowed_during_screenshot(release)
+            } else {
+                true
+            }
+        }
+    }
+}
+
 fn allowed_when_locked(action: &Action) -> bool {
     matches!(
         action,
@@ -6053,6 +6836,10 @@ fn allowed_during_screenshot(action: &Action) -> bool {
             | Action::SetWindowWidth(_)
             | Action::SetWindowHeight(_)
             | Action::SetColumnWidth(_)
+            // The screenshot UI's own actions.
+            | Action::CancelScreenshot
+            | Action::ConfirmScreenshot { .. }
+            | Action::ScreenshotTogglePointer
     )
 }
 
@@ -6102,8 +6889,9 @@ fn hardcoded_overview_bind(raw: Keysym, mods: ModifiersState, is_expo: bool) -> 
             trigger: Trigger::Keysym(raw),
             modifiers: Modifiers::empty(),
         },
-        action,
+        action: BoundAction::Press(action),
         repeat,
+        pass_through: None,
         cooldown: None,
         allow_when_locked: false,
         allow_inhibiting: false,
@@ -6111,12 +6899,17 @@ fn hardcoded_overview_bind(raw: Keysym, mods: ModifiersState, is_expo: bool) -> 
     })
 }
 
-pub fn apply_libinput_settings(config: &clarion_config::Input, device: &mut input::Device) {
+pub fn apply_libinput_settings(
+    config: &clarion_config::Input,
+    device: &mut input::Device,
+    touchpad_disabled_by_toggle: bool,
+) {
     // According to Mutter code, this setting is specific to touchpads.
     let is_touchpad = device.config_tap_finger_count() > 0;
     if is_touchpad {
         let c = &config.touchpad;
-        let _ = device.config_send_events_set_mode(if c.off {
+        let is_off = c.off || touchpad_disabled_by_toggle;
+        let _ = device.config_send_events_set_mode(if is_off {
             input::SendEventsMode::DISABLED
         } else if c.disabled_on_external_mouse {
             input::SendEventsMode::DISABLED_ON_EXTERNAL_MOUSE
@@ -6495,6 +7288,7 @@ fn grab_allows_hot_corner(grab: &(dyn PointerGrab<State> + 'static)) -> bool {
 /// Includes dynamically populated bindings like the MRU UI.
 fn make_binds_iter<'a>(
     config: &'a Config,
+    screenshot_ui: &'a ScreenshotUi,
     mru: &'a mut WindowMruUi,
     mods: Modifiers,
 ) -> impl Iterator<Item = &'a Bind> + Clone {
@@ -6509,13 +7303,33 @@ fn make_binds_iter<'a>(
     let mru_open_binds = mru.is_open().then(|| mru.opened_bindings(mods));
     let mru_open_binds = mru_open_binds.into_iter().flatten();
 
-    // General binds take precedence over the MRU binds.
-    general_binds.chain(mru_binds).chain(mru_open_binds)
+    // Screenshot UI binds already disable themselves when it's closed. They
+    // take precedence over general and MRU binds.
+    let screenshot_binds = screenshot_ui.binds();
+
+    screenshot_binds
+        .chain(general_binds)
+        .chain(mru_binds)
+        .chain(mru_open_binds)
+}
+
+/// Resolve the settings binary for the compositor's spawn path, which normally
+/// does not include `~/.local/bin`.
+fn settings_command() -> String {
+    if let Some(home) = std::env::var_os("HOME") {
+        let installed = std::path::PathBuf::from(home).join(".local/bin/clarion-settings");
+        if installed.is_file() {
+            return installed.to_string_lossy().into_owned();
+        }
+    }
+    "clarion-settings".to_owned()
 }
 
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
+
+    use smithay::input::keyboard::FilterResult;
 
     use super::*;
     use crate::animation::Clock;
@@ -6533,8 +7347,9 @@ mod tests {
                 trigger: Trigger::Keysym(Keysym::F1),
                 modifiers: Modifiers::empty(),
             },
-            action: Action::ShowHotkeyOverlay,
+            action: BoundAction::Press(Action::ShowHotkeyOverlay),
             repeat: true,
+            pass_through: None,
             cooldown: None,
             allow_when_locked: false,
             allow_inhibiting: false,
@@ -6552,7 +7367,7 @@ mod tests {
                 KeyState::Released
             },
             SERIAL_COUNTER.next_serial(),
-            0,
+            smithay::backend::input::InputTime::from_millis(0),
             |_, _, _| FilterResult::Intercept(()),
         );
     }
@@ -6626,6 +7441,304 @@ mod tests {
         f.state.server.dispatch();
         assert!(f.clarion().bind_repeat_timer.is_none());
         assert!(!f.clarion().hotkey_overlay.is_open());
+    }
+
+    #[test]
+    fn release_held_inputs_clears_modifiers_and_suppression() {
+        let mut f = repeat_fixture();
+        let state = f.clarion_state();
+        let shift = Keycode::from(50_u32);
+        seat_key(state, shift, true);
+        state.clarion.suppressed_keys.insert(shift);
+        assert!(
+            state
+                .clarion
+                .seat
+                .get_keyboard()
+                .unwrap()
+                .modifier_state()
+                .shift
+        );
+
+        state.release_held_inputs(InputTime::now());
+
+        assert!(
+            !state
+                .clarion
+                .seat
+                .get_keyboard()
+                .unwrap()
+                .modifier_state()
+                .shift
+        );
+        assert!(state.clarion.suppressed_keys.is_empty());
+    }
+
+    #[test]
+    fn bare_modifier_triggers_match_modifier_keysyms() {
+        let bind = |trigger, modifiers| Bind {
+            key: Key { trigger, modifiers },
+            action: BoundAction::Press(Action::CloseWindow),
+            repeat: true,
+            pass_through: None,
+            cooldown: None,
+            allow_when_locked: false,
+            allow_inhibiting: false,
+            hotkey_overlay_title: None,
+        };
+
+        let mod_bind = bind(Trigger::CompositorMod, Modifiers::COMPOSITOR);
+        let super_mods = ModifiersState {
+            logo: true,
+            ..Default::default()
+        };
+        assert!(find_bind(
+            [&mod_bind].into_iter(),
+            ModKey::Super,
+            Keysym::Super_L,
+            Some(Keysym::Super_L),
+            None,
+            super_mods,
+            false,
+        )
+        .is_some());
+
+        let alt_bind = bind(Trigger::Modifier(ModKey::Alt), Modifiers::ALT);
+        let alt_mods = ModifiersState {
+            alt: true,
+            ..Default::default()
+        };
+        assert!(find_bind(
+            [&alt_bind].into_iter(),
+            ModKey::Super,
+            Keysym::Alt_L,
+            Some(Keysym::Alt_L),
+            None,
+            alt_mods,
+            false,
+        )
+        .is_some());
+    }
+
+    #[test]
+    fn generic_modifier_bind_triggers_in_any_press_order() {
+        let bind = Bind {
+            key: Key {
+                trigger: Trigger::Modifier(ModKey::Alt),
+                modifiers: Modifiers::CTRL | Modifiers::ALT,
+            },
+            action: BoundAction::Press(Action::CloseWindow),
+            repeat: true,
+            pass_through: None,
+            cooldown: None,
+            allow_when_locked: false,
+            allow_inhibiting: false,
+            hotkey_overlay_title: None,
+        };
+        let mods = ModifiersState {
+            ctrl: true,
+            alt: true,
+            ..Default::default()
+        };
+
+        for key in [Keysym::Control_L, Keysym::Alt_L] {
+            assert!(
+                find_bind(
+                    [&bind].into_iter(),
+                    ModKey::Super,
+                    key,
+                    Some(key),
+                    None,
+                    mods,
+                    false,
+                )
+                .is_some(),
+                "pressing {key:?} should trigger Ctrl+Alt"
+            );
+        }
+
+        assert!(find_bind(
+            [&bind].into_iter(),
+            ModKey::Super,
+            Keysym::a,
+            Some(Keysym::a),
+            None,
+            mods,
+            false,
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn bind_lookup_uses_raw_ascii_after_raw_fallback() {
+        let bind = |key| Bind {
+            key: Key {
+                trigger: Trigger::Keysym(key),
+                modifiers: Modifiers::empty(),
+            },
+            action: BoundAction::Press(Action::CloseWindow),
+            repeat: true,
+            pass_through: None,
+            cooldown: None,
+            allow_when_locked: false,
+            allow_inhibiting: false,
+            hotkey_overlay_title: None,
+        };
+        let raw = bind(Keysym::b);
+        let ascii = bind(Keysym::c);
+
+        let found = find_bind(
+            [&raw, &ascii].into_iter(),
+            ModKey::Super,
+            Keysym::a,
+            Some(Keysym::b),
+            Some(Keysym::c),
+            ModifiersState::default(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(found.key.trigger, Trigger::Keysym(Keysym::b));
+
+        let found = find_bind(
+            [&ascii].into_iter(),
+            ModKey::Super,
+            Keysym::a,
+            Some(Keysym::b),
+            Some(Keysym::c),
+            ModifiersState::default(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(found.key.trigger, Trigger::Keysym(Keysym::c));
+    }
+
+    #[test]
+    fn bind_lookup_prefers_modified_keysym_over_raw_fallback() {
+        let bind = |key| Bind {
+            key: Key {
+                trigger: Trigger::Keysym(key),
+                modifiers: Modifiers::empty(),
+            },
+            action: BoundAction::Press(Action::CloseWindow),
+            repeat: true,
+            pass_through: None,
+            cooldown: None,
+            allow_when_locked: false,
+            allow_inhibiting: false,
+            hotkey_overlay_title: None,
+        };
+        let modified = bind(Keysym::a);
+        let raw = bind(Keysym::b);
+
+        let found = find_bind(
+            [&modified, &raw].into_iter(),
+            ModKey::Super,
+            Keysym::a,
+            Some(Keysym::b),
+            None,
+            ModifiersState::default(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(found.key.trigger, Trigger::Keysym(Keysym::a));
+    }
+
+    #[test]
+    fn pass_through_runs_the_bind_without_suppressing_the_key() {
+        let binding = Bind {
+            key: Key {
+                trigger: Trigger::Keysym(Keysym::o),
+                modifiers: Modifiers::empty(),
+            },
+            action: BoundAction::Press(Action::CloseWindow),
+            repeat: true,
+            pass_through: Some(true),
+            cooldown: None,
+            allow_when_locked: false,
+            allow_inhibiting: false,
+            hotkey_overlay_title: None,
+        };
+        let screenshot_ui = ScreenshotUi::new(Clock::default(), Default::default());
+        let key = Keycode::from(Keysym::o.raw() + 8);
+        let mut suppressed = HashSet::new();
+        let result = should_intercept_key(
+            &mut suppressed,
+            &mut HashMap::new(),
+            &HashMap::new(),
+            std::iter::once(&binding),
+            ModKey::Super,
+            key,
+            Keysym::o,
+            Some(Keysym::o),
+            None,
+            true,
+            ModifiersState::default(),
+            screenshot_ui.is_open(),
+            false,
+            false,
+            false,
+        );
+        assert!(matches!(result, ShouldInterceptResult::ForwardAndHandle(_)));
+        assert!(!suppressed.contains(&key));
+    }
+
+    #[test]
+    fn locked_keys_forward_when_bind_disallows_lock() {
+        let binding = Bind {
+            key: Key {
+                trigger: Trigger::Keysym(Keysym::o),
+                modifiers: Modifiers::empty(),
+            },
+            action: BoundAction::Press(Action::CloseWindow),
+            repeat: true,
+            pass_through: None,
+            cooldown: None,
+            allow_when_locked: false,
+            allow_inhibiting: false,
+            hotkey_overlay_title: None,
+        };
+        let screenshot_ui = ScreenshotUi::new(Clock::default(), Default::default());
+        let key = Keycode::from(Keysym::o.raw() + 8);
+        let intercept = |suppressed: &mut HashSet<Keycode>, bind: &Bind, is_locked| {
+            should_intercept_key(
+                suppressed,
+                &mut HashMap::new(),
+                &HashMap::new(),
+                std::iter::once(bind),
+                ModKey::Super,
+                key,
+                Keysym::o,
+                Some(Keysym::o),
+                None,
+                true,
+                ModifiersState::default(),
+                screenshot_ui.is_open(),
+                false,
+                false,
+                is_locked,
+            )
+        };
+
+        let mut suppressed = HashSet::new();
+        assert!(matches!(
+            intercept(&mut suppressed, &binding, true),
+            ShouldInterceptResult::Forward
+        ));
+        assert!(!suppressed.contains(&key));
+        assert!(matches!(
+            intercept(&mut suppressed, &binding, false),
+            ShouldInterceptResult::InterceptAndHandle(_)
+        ));
+        assert!(suppressed.contains(&key));
+
+        let mut allowed = binding.clone();
+        allowed.allow_when_locked = true;
+        let mut suppressed = HashSet::new();
+        assert!(matches!(
+            intercept(&mut suppressed, &allowed, true),
+            ShouldInterceptResult::InterceptAndHandle(_)
+        ));
+        assert!(suppressed.contains(&key));
     }
 
     #[test]
@@ -6710,8 +7823,9 @@ mod tests {
                 trigger: Trigger::Keysym(Keysym::o),
                 modifiers: Modifiers::COMPOSITOR,
             },
-            action: Action::ToggleOverview,
+            action: BoundAction::Press(Action::ToggleOverview),
             repeat: false,
+            pass_through: None,
             cooldown: None,
             allow_when_locked: false,
             allow_inhibiting: false,
@@ -6728,46 +7842,56 @@ mod tests {
             let desktop_shortcut = desktop && is_macos_desktop_shortcut(Some(Keysym::o), mods);
             should_intercept_key(
                 &mut suppressed,
+                &mut HashMap::new(),
+                &HashMap::new(),
                 std::iter::once(&binding).filter(|_| !desktop_shortcut),
                 ModKey::Super,
                 key,
                 Keysym::o,
                 Some(Keysym::o),
+                None,
                 pressed,
                 mods,
-                &screenshot_ui,
+                screenshot_ui.is_open(),
+                false,
                 false,
                 false,
             )
         };
         // Base macOS desktop receives both halves, even if focus/style changes
         // before release or the Command key is released first.
-        assert!(matches!(input(true, true, command), FilterResult::Forward));
+        assert!(matches!(
+            input(true, true, command),
+            ShouldInterceptResult::Forward
+        ));
         assert!(matches!(
             input(false, false, command),
-            FilterResult::Forward
+            ShouldInterceptResult::Forward
         ));
-        assert!(matches!(input(true, true, command), FilterResult::Forward));
+        assert!(matches!(
+            input(true, true, command),
+            ShouldInterceptResult::Forward
+        ));
         assert!(matches!(
             input(true, false, ModifiersState::default()),
-            FilterResult::Forward
+            ShouldInterceptResult::Forward
         ));
         // The reverse transition must not leak an unmatched release to the desktop.
         assert!(matches!(
             input(false, true, command),
-            FilterResult::Intercept(Some(_))
+            ShouldInterceptResult::InterceptAndHandle(_)
         ));
         assert!(matches!(
             input(true, false, command),
-            FilterResult::Intercept(None)
+            ShouldInterceptResult::InterceptOnly
         ));
         assert!(matches!(
             input(false, true, command),
-            FilterResult::Intercept(Some(_))
+            ShouldInterceptResult::InterceptAndHandle(_)
         ));
         assert!(matches!(
             input(true, false, ModifiersState::default()),
-            FilterResult::Intercept(None)
+            ShouldInterceptResult::InterceptOnly
         ));
         assert!(suppressed.is_empty());
     }
@@ -6799,18 +7923,22 @@ mod tests {
                 matches!(
                     should_intercept_key(
                         &mut suppressed,
+                        &mut HashMap::new(),
+                        &HashMap::new(),
                         std::iter::empty::<&Bind>(),
                         ModKey::Super,
                         key,
                         keysym,
                         Some(keysym),
+                        None,
                         false,
                         ModifiersState::default(),
-                        &screenshot_ui,
+                        screenshot_ui.is_open(),
+                        false,
                         false,
                         false,
                     ),
-                    FilterResult::Intercept(None)
+                    ShouldInterceptResult::InterceptOnly
                 )
             }
         };
@@ -6901,8 +8029,9 @@ mod tests {
                 trigger: Trigger::Keysym(close_keysym),
                 modifiers: Modifiers::COMPOSITOR | Modifiers::CTRL,
             },
-            action: Action::CloseWindow,
+            action: BoundAction::Press(Action::CloseWindow),
             repeat: true,
+            pass_through: None,
             cooldown: None,
             allow_when_locked: false,
             allow_inhibiting: true,
@@ -6923,16 +8052,20 @@ mod tests {
         let close_key_event = |suppr: &mut HashSet<Keycode>, mods: ModifiersState, pressed| {
             should_intercept_key(
                 suppr,
+                &mut HashMap::new(),
+                &HashMap::new(),
                 &bindings.0,
                 comp_mod,
                 close_key_code,
                 close_keysym,
                 Some(close_keysym),
+                None,
                 pressed,
                 mods,
-                &screenshot_ui,
+                screenshot_ui.is_open(),
                 disable_power_key_handling,
                 is_inhibiting_shortcuts.get(),
+                false,
             )
         };
 
@@ -6940,16 +8073,20 @@ mod tests {
         let none_key_event = |suppr: &mut HashSet<Keycode>, mods: ModifiersState, pressed| {
             should_intercept_key(
                 suppr,
+                &mut HashMap::new(),
+                &HashMap::new(),
                 &bindings.0,
                 comp_mod,
                 Keycode::from(Keysym::l.raw() + 8),
                 Keysym::l,
                 Some(Keysym::l),
+                None,
                 pressed,
                 mods,
-                &screenshot_ui,
+                screenshot_ui.is_open(),
                 disable_power_key_handling,
                 is_inhibiting_shortcuts.get(),
+                false,
             )
         };
 
@@ -6964,69 +8101,69 @@ mod tests {
         let filter = close_key_event(&mut suppressed_keys, mods, true);
         assert!(matches!(
             filter,
-            FilterResult::Intercept(Some(Bind {
-                action: Action::CloseWindow,
+            ShouldInterceptResult::InterceptAndHandle(Bind {
+                action: BoundAction::Press(Action::CloseWindow),
                 ..
-            }))
+            })
         ));
         assert!(suppressed_keys.contains(&close_key_code));
 
         let filter = close_key_event(&mut suppressed_keys, mods, false);
-        assert!(matches!(filter, FilterResult::Intercept(None)));
+        assert!(matches!(filter, ShouldInterceptResult::InterceptOnly));
         assert!(suppressed_keys.is_empty());
 
         // Remove mod to make it for a binding.
 
         mods.shift = true;
         let filter = close_key_event(&mut suppressed_keys, mods, true);
-        assert!(matches!(filter, FilterResult::Forward));
+        assert!(matches!(filter, ShouldInterceptResult::Forward));
 
         mods.shift = false;
         let filter = close_key_event(&mut suppressed_keys, mods, false);
-        assert!(matches!(filter, FilterResult::Forward));
+        assert!(matches!(filter, ShouldInterceptResult::Forward));
 
         // Just none press/release.
 
         let filter = none_key_event(&mut suppressed_keys, mods, true);
-        assert!(matches!(filter, FilterResult::Forward));
+        assert!(matches!(filter, ShouldInterceptResult::Forward));
 
         let filter = none_key_event(&mut suppressed_keys, mods, false);
-        assert!(matches!(filter, FilterResult::Forward));
+        assert!(matches!(filter, ShouldInterceptResult::Forward));
 
         // Press action, press arbitrary, release action, release arbitrary.
 
         let filter = close_key_event(&mut suppressed_keys, mods, true);
         assert!(matches!(
             filter,
-            FilterResult::Intercept(Some(Bind {
-                action: Action::CloseWindow,
+            ShouldInterceptResult::InterceptAndHandle(Bind {
+                action: BoundAction::Press(Action::CloseWindow),
                 ..
-            }))
+            })
         ));
 
         let filter = none_key_event(&mut suppressed_keys, mods, true);
-        assert!(matches!(filter, FilterResult::Forward));
+        assert!(matches!(filter, ShouldInterceptResult::Forward));
 
         let filter = close_key_event(&mut suppressed_keys, mods, false);
-        assert!(matches!(filter, FilterResult::Intercept(None)));
+        assert!(matches!(filter, ShouldInterceptResult::InterceptOnly));
 
         let filter = none_key_event(&mut suppressed_keys, mods, false);
-        assert!(matches!(filter, FilterResult::Forward));
+        assert!(matches!(filter, ShouldInterceptResult::Forward));
 
         // Trigger and remove all mods.
 
         let filter = close_key_event(&mut suppressed_keys, mods, true);
         assert!(matches!(
             filter,
-            FilterResult::Intercept(Some(Bind {
-                action: Action::CloseWindow,
+            ShouldInterceptResult::InterceptAndHandle(Bind {
+                action: BoundAction::Press(Action::CloseWindow),
                 ..
-            }))
+            })
         ));
 
         mods = Default::default();
         let filter = close_key_event(&mut suppressed_keys, mods, false);
-        assert!(matches!(filter, FilterResult::Intercept(None)));
+        assert!(matches!(filter, ShouldInterceptResult::InterceptOnly));
 
         // Ensure that no keys are being suppressed.
         assert!(suppressed_keys.is_empty());
@@ -7043,39 +8180,39 @@ mod tests {
         };
 
         let filter = close_key_event(&mut suppressed_keys, mods, true);
-        assert!(matches!(filter, FilterResult::Forward));
+        assert!(matches!(filter, ShouldInterceptResult::Forward));
         assert!(suppressed_keys.is_empty());
 
         let filter = close_key_event(&mut suppressed_keys, mods, false);
-        assert!(matches!(filter, FilterResult::Forward));
+        assert!(matches!(filter, ShouldInterceptResult::Forward));
         assert!(suppressed_keys.is_empty());
 
         // Toggle it off after pressing the shortcut.
         let filter = close_key_event(&mut suppressed_keys, mods, true);
-        assert!(matches!(filter, FilterResult::Forward));
+        assert!(matches!(filter, ShouldInterceptResult::Forward));
         assert!(suppressed_keys.is_empty());
 
         is_inhibiting_shortcuts.set(false);
 
         let filter = close_key_event(&mut suppressed_keys, mods, false);
-        assert!(matches!(filter, FilterResult::Forward));
+        assert!(matches!(filter, ShouldInterceptResult::Forward));
         assert!(suppressed_keys.is_empty());
 
         // Toggle it on after pressing the shortcut.
         let filter = close_key_event(&mut suppressed_keys, mods, true);
         assert!(matches!(
             filter,
-            FilterResult::Intercept(Some(Bind {
-                action: Action::CloseWindow,
+            ShouldInterceptResult::InterceptAndHandle(Bind {
+                action: BoundAction::Press(Action::CloseWindow),
                 ..
-            }))
+            })
         ));
         assert!(suppressed_keys.contains(&close_key_code));
 
         is_inhibiting_shortcuts.set(true);
 
         let filter = close_key_event(&mut suppressed_keys, mods, false);
-        assert!(matches!(filter, FilterResult::Intercept(None)));
+        assert!(matches!(filter, ShouldInterceptResult::InterceptOnly));
         assert!(suppressed_keys.is_empty());
     }
 
@@ -7087,8 +8224,9 @@ mod tests {
                     trigger: Trigger::Keysym(Keysym::q),
                     modifiers: Modifiers::COMPOSITOR,
                 },
-                action: Action::CloseWindow,
+                action: BoundAction::Press(Action::CloseWindow),
                 repeat: true,
+                pass_through: None,
                 cooldown: None,
                 allow_when_locked: false,
                 allow_inhibiting: true,
@@ -7099,8 +8237,9 @@ mod tests {
                     trigger: Trigger::Keysym(Keysym::h),
                     modifiers: Modifiers::SUPER,
                 },
-                action: Action::FocusColumnLeft,
+                action: BoundAction::Press(Action::FocusColumnLeft),
                 repeat: true,
+                pass_through: None,
                 cooldown: None,
                 allow_when_locked: false,
                 allow_inhibiting: true,
@@ -7111,8 +8250,9 @@ mod tests {
                     trigger: Trigger::Keysym(Keysym::j),
                     modifiers: Modifiers::empty(),
                 },
-                action: Action::FocusWindowDown,
+                action: BoundAction::Press(Action::FocusWindowDown),
                 repeat: true,
+                pass_through: None,
                 cooldown: None,
                 allow_when_locked: false,
                 allow_inhibiting: true,
@@ -7123,8 +8263,9 @@ mod tests {
                     trigger: Trigger::Keysym(Keysym::k),
                     modifiers: Modifiers::COMPOSITOR | Modifiers::SUPER,
                 },
-                action: Action::FocusWindowUp,
+                action: BoundAction::Press(Action::FocusWindowUp),
                 repeat: true,
+                pass_through: None,
                 cooldown: None,
                 allow_when_locked: false,
                 allow_inhibiting: true,
@@ -7135,8 +8276,9 @@ mod tests {
                     trigger: Trigger::Keysym(Keysym::l),
                     modifiers: Modifiers::SUPER | Modifiers::ALT,
                 },
-                action: Action::FocusColumnRight,
+                action: BoundAction::Press(Action::FocusColumnRight),
                 repeat: true,
+                pass_through: None,
                 cooldown: None,
                 allow_when_locked: false,
                 allow_inhibiting: true,
@@ -7263,6 +8405,466 @@ mod tests {
             None,
         );
     }
+
+    const RELEASE_TEST_KEYSYM: Keysym = Keysym::q;
+    fn release_test_code() -> Keycode {
+        Keycode::from(RELEASE_TEST_KEYSYM.raw() + 8u32)
+    }
+
+    /// Returns a `Mod+Q` bind with the given action and default flags.
+    fn release_test_bind(action: BoundAction) -> Bind {
+        Bind {
+            key: Key {
+                trigger: Trigger::Keysym(RELEASE_TEST_KEYSYM),
+                modifiers: Modifiers::COMPOSITOR,
+            },
+            action,
+            repeat: false,
+            pass_through: None,
+            cooldown: None,
+            allow_when_locked: false,
+            allow_inhibiting: true,
+            hotkey_overlay_title: None,
+        }
+    }
+
+    fn process_release_test_key(
+        suppressed_keys: &mut HashSet<Keycode>,
+        pending_release_binds: &mut HashMap<Keycode, Bind>,
+        bindings: &Binds,
+        pressed: bool,
+        is_locked: bool,
+    ) -> ShouldInterceptResult {
+        should_intercept_key(
+            suppressed_keys,
+            pending_release_binds,
+            &HashMap::new(),
+            &bindings.0,
+            ModKey::Super,
+            release_test_code(),
+            RELEASE_TEST_KEYSYM,
+            Some(RELEASE_TEST_KEYSYM),
+            None,
+            pressed,
+            ModifiersState {
+                logo: true,
+                ..Default::default()
+            },
+            false,
+            false,
+            false,
+            is_locked,
+        )
+    }
+
+    #[test]
+    fn press_only_bind_does_not_record_a_release() {
+        let bindings = Binds(vec![release_test_bind(BoundAction::Press(
+            Action::CloseWindow,
+        ))]);
+        let mut suppressed_keys = HashSet::new();
+        let mut pending = HashMap::new();
+
+        let result =
+            process_release_test_key(&mut suppressed_keys, &mut pending, &bindings, true, false);
+        assert!(matches!(
+            result,
+            ShouldInterceptResult::InterceptAndHandle(Bind {
+                action: BoundAction::Press(Action::CloseWindow),
+                ..
+            })
+        ));
+        assert!(suppressed_keys.contains(&release_test_code()));
+        assert!(pending.is_empty());
+
+        let result =
+            process_release_test_key(&mut suppressed_keys, &mut pending, &bindings, false, false);
+        assert!(matches!(result, ShouldInterceptResult::InterceptOnly));
+        assert!(suppressed_keys.is_empty());
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn both_bind_runs_press_then_release() {
+        let bindings = Binds(vec![release_test_bind(BoundAction::Both {
+            press: Action::CloseWindow,
+            release: Action::CenterColumn,
+        })]);
+        let mut suppressed_keys = HashSet::new();
+        let mut pending = HashMap::new();
+
+        let result =
+            process_release_test_key(&mut suppressed_keys, &mut pending, &bindings, true, false);
+        assert!(matches!(
+            result,
+            ShouldInterceptResult::InterceptAndHandle(Bind {
+                action: BoundAction::Both {
+                    press: Action::CloseWindow,
+                    ..
+                },
+                ..
+            })
+        ));
+        assert!(suppressed_keys.contains(&release_test_code()));
+        assert!(pending.contains_key(&release_test_code()));
+
+        let result =
+            process_release_test_key(&mut suppressed_keys, &mut pending, &bindings, false, false);
+        assert!(matches!(
+            result,
+            ShouldInterceptResult::InterceptAndHandle(Bind {
+                action: BoundAction::Both {
+                    release: Action::CenterColumn,
+                    ..
+                },
+                ..
+            })
+        ));
+        assert!(suppressed_keys.is_empty());
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn release_only_bind_is_recorded_on_press_and_runs_on_release() {
+        let bindings = Binds(vec![release_test_bind(BoundAction::Release(
+            Action::ToggleOverview,
+        ))]);
+        let mut suppressed_keys = HashSet::new();
+        let mut pending = HashMap::new();
+
+        let result =
+            process_release_test_key(&mut suppressed_keys, &mut pending, &bindings, true, false);
+        assert!(matches!(result, ShouldInterceptResult::Forward));
+        assert!(suppressed_keys.is_empty());
+        assert!(pending.contains_key(&release_test_code()));
+
+        let result =
+            process_release_test_key(&mut suppressed_keys, &mut pending, &bindings, false, false);
+        assert!(matches!(
+            result,
+            ShouldInterceptResult::ForwardAndHandle(Bind {
+                action: BoundAction::Release(Action::ToggleOverview),
+                ..
+            })
+        ));
+        assert!(suppressed_keys.is_empty());
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn release_only_bind_can_opt_out_of_pass_through() {
+        let mut bind = release_test_bind(BoundAction::Release(Action::ToggleOverview));
+        bind.pass_through = Some(false);
+        let bindings = Binds(vec![bind]);
+        let mut suppressed_keys = HashSet::new();
+        let mut pending = HashMap::new();
+
+        let result =
+            process_release_test_key(&mut suppressed_keys, &mut pending, &bindings, true, false);
+        assert!(matches!(result, ShouldInterceptResult::InterceptOnly));
+        assert!(suppressed_keys.contains(&release_test_code()));
+        assert!(pending.contains_key(&release_test_code()));
+
+        let result =
+            process_release_test_key(&mut suppressed_keys, &mut pending, &bindings, false, false);
+        assert!(matches!(
+            result,
+            ShouldInterceptResult::InterceptAndHandle(Bind {
+                action: BoundAction::Release(Action::ToggleOverview),
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn release_only_bind_allowed_while_locked_is_recorded_and_runs() {
+        let mut bind = release_test_bind(BoundAction::Release(Action::Suspend));
+        bind.allow_when_locked = true;
+        let bindings = Binds(vec![bind]);
+        let mut suppressed_keys = HashSet::new();
+        let mut pending = HashMap::new();
+
+        let result =
+            process_release_test_key(&mut suppressed_keys, &mut pending, &bindings, true, true);
+        assert!(matches!(result, ShouldInterceptResult::Forward));
+        assert!(pending.contains_key(&release_test_code()));
+
+        let result =
+            process_release_test_key(&mut suppressed_keys, &mut pending, &bindings, false, true);
+        assert!(matches!(
+            result,
+            ShouldInterceptResult::ForwardAndHandle(Bind {
+                action: BoundAction::Release(Action::Suspend),
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn release_only_bind_not_allowed_while_locked_is_not_recorded() {
+        let bindings = Binds(vec![release_test_bind(BoundAction::Release(
+            Action::CloseWindow,
+        ))]);
+        let mut suppressed_keys = HashSet::new();
+        let mut pending = HashMap::new();
+
+        let result =
+            process_release_test_key(&mut suppressed_keys, &mut pending, &bindings, true, true);
+        assert!(matches!(result, ShouldInterceptResult::Forward));
+        assert!(pending.is_empty());
+
+        let result =
+            process_release_test_key(&mut suppressed_keys, &mut pending, &bindings, false, true);
+        assert!(matches!(result, ShouldInterceptResult::Forward));
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn bind_allowed_when_locked_requires_both_actions_of_a_both_bind() {
+        let both = |press, release| release_test_bind(BoundAction::Both { press, release });
+        assert!(!bind_allowed_when_locked(
+            &both(Action::Suspend, Action::CloseWindow),
+            true
+        ));
+        assert!(!bind_allowed_when_locked(
+            &both(Action::CloseWindow, Action::Suspend),
+            true
+        ));
+        assert!(bind_allowed_when_locked(
+            &both(Action::Suspend, Action::PowerOffMonitors),
+            true
+        ));
+
+        // The press already ran, so the release must run even if the screen got locked.
+        assert!(bind_allowed_when_locked(
+            &both(Action::Suspend, Action::CloseWindow),
+            false
+        ));
+    }
+
+    #[test]
+    fn bind_allowed_during_screenshot_requires_both_actions_of_a_both_bind() {
+        let both = |press, release| release_test_bind(BoundAction::Both { press, release });
+        assert!(!bind_allowed_during_screenshot(
+            &both(Action::MoveColumnLeft, Action::CloseWindow),
+            true
+        ));
+        assert!(!bind_allowed_during_screenshot(
+            &both(Action::CloseWindow, Action::MoveColumnLeft),
+            true
+        ));
+        assert!(bind_allowed_during_screenshot(
+            &both(Action::MoveColumnLeft, Action::MoveWindowUp),
+            true
+        ));
+
+        assert!(bind_allowed_during_screenshot(
+            &both(Action::MoveColumnLeft, Action::CloseWindow),
+            false
+        ));
+    }
+
+    #[test]
+    fn screenshot_ui_actions_are_allowed_while_screenshot_ui_is_open() {
+        // These actions are synthesized by the screenshot UI itself, so the screenshot gate in
+        // handle_bind() must not swallow them.
+        for action in [
+            Action::CancelScreenshot,
+            Action::ConfirmScreenshot {
+                write_to_disk: true,
+            },
+            Action::ScreenshotTogglePointer,
+        ] {
+            assert!(allowed_during_screenshot(&action), "{action:?}");
+            assert!(
+                bind_allowed_during_screenshot(
+                    &release_test_bind(BoundAction::Press(action)),
+                    true
+                ),
+                "screenshot action blocked by bind_allowed_during_screenshot"
+            );
+        }
+    }
+
+    #[test]
+    fn screenshot_ui_actions_use_raw_keysym_for_unmodified_keys() {
+        let mut config = Config::default();
+        config.animations.off = true;
+        config.hotkey_overlay.skip_at_startup = true;
+        let mut f = crate::tests::Fixture::with_config(config);
+        f.init_gles_renderer();
+        f.add_output(1, (320, 240));
+        let state = f.clarion_state();
+        state.do_action(Action::Screenshot(false, None), false);
+        assert!(state.clarion.screenshot_ui.is_open());
+
+        // Unmodified keys have raw == modified. The raw symbol must still be available to the
+        // screenshot UI and the other physical-key interfaces.
+        let code = state
+            .clarion
+            .seat
+            .get_keyboard()
+            .unwrap()
+            .keycode_for_keysym(Keysym::Escape)
+            .unwrap();
+        let raw = Cell::new(None);
+        state.clarion.seat.get_keyboard().unwrap().input(
+            state,
+            code,
+            KeyState::Pressed,
+            SERIAL_COUNTER.next_serial(),
+            smithay::backend::input::InputTime::from_millis(0),
+            |_, _, keysym| {
+                raw.set(raw_key_symbols(&keysym, code).0);
+                FilterResult::Intercept(())
+            },
+        );
+        assert_eq!(raw.get(), Some(Keysym::Escape));
+
+        let mut suppressed_keys = HashSet::new();
+        let mut pending_release_binds = HashMap::new();
+        let result = should_intercept_key(
+            &mut suppressed_keys,
+            &mut pending_release_binds,
+            &HashMap::new(),
+            state.clarion.screenshot_ui.binds(),
+            ModKey::Super,
+            code,
+            Keysym::Escape,
+            raw.get(),
+            None,
+            true,
+            ModifiersState::default(),
+            state.clarion.screenshot_ui.is_open(),
+            false,
+            false,
+            false,
+        );
+        let ShouldInterceptResult::InterceptAndHandle(bind) = result else {
+            panic!("expected a screenshot action, got {result:?}");
+        };
+        assert!(matches!(
+            bind.action,
+            BoundAction::Press(Action::CancelScreenshot)
+        ));
+
+        state.handle_bind(bind, true, InputTime::now());
+        assert!(!state.clarion.screenshot_ui.is_open());
+    }
+
+    #[test]
+    fn release_only_bind_runs_its_action() {
+        let mut f = repeat_fixture();
+        let state = f.clarion_state();
+        assert!(!state.clarion.debug_draw_opaque_regions);
+
+        state.handle_bind(
+            release_test_bind(BoundAction::Release(Action::DebugToggleOpaqueRegions)),
+            false,
+            InputTime::now(),
+        );
+
+        assert!(state.clarion.debug_draw_opaque_regions);
+    }
+
+    #[test]
+    fn mouse_and_tablet_release_binds_run_and_clear_suppression() {
+        let mut f = repeat_fixture();
+        let state = f.clarion_state();
+
+        let mouse_bind = release_test_bind(BoundAction::Release(Action::DebugToggleOpaqueRegions));
+        state
+            .clarion
+            .pending_mouse_release_binds
+            .insert(0x110, mouse_bind);
+        state.clarion.suppressed_buttons.insert(0x110);
+
+        let bind = take_button_release_bind(
+            &mut state.clarion.pending_mouse_release_binds,
+            &mut state.clarion.suppressed_buttons,
+            0x110,
+        )
+        .unwrap();
+        assert!(state.clarion.pending_mouse_release_binds.is_empty());
+        assert!(state.clarion.suppressed_buttons.is_empty());
+        state.handle_bind(bind, false, InputTime::now());
+        assert!(state.clarion.debug_draw_opaque_regions);
+
+        state.clarion.debug_draw_opaque_regions = false;
+        let tablet_bind = release_test_bind(BoundAction::Release(Action::DebugToggleOpaqueRegions));
+        state
+            .clarion
+            .pending_tablet_release_binds
+            .insert(0x14b, tablet_bind);
+        state.clarion.suppressed_buttons.insert(0x14b);
+
+        let bind = take_button_release_bind(
+            &mut state.clarion.pending_tablet_release_binds,
+            &mut state.clarion.suppressed_buttons,
+            0x14b,
+        )
+        .unwrap();
+        assert!(state.clarion.pending_tablet_release_binds.is_empty());
+        assert!(state.clarion.suppressed_buttons.is_empty());
+        state.handle_bind(bind, false, InputTime::now());
+        assert!(state.clarion.debug_draw_opaque_regions);
+    }
+
+    #[test]
+    fn release_held_inputs_runs_pending_release_actions() {
+        let mut f = repeat_fixture();
+        let state = f.clarion_state();
+        state.clarion.pending_release_binds.insert(
+            release_test_code(),
+            release_test_bind(BoundAction::Release(Action::DebugToggleOpaqueRegions)),
+        );
+        assert!(!state.clarion.debug_draw_opaque_regions);
+
+        state.release_held_inputs(InputTime::now());
+
+        assert!(state.clarion.pending_release_binds.is_empty());
+        assert!(state.clarion.debug_draw_opaque_regions);
+    }
+
+    #[test]
+    fn cancel_interrupted_release_binds_keeps_only_press_binds() {
+        let mut f = repeat_fixture();
+        let state = f.clarion_state();
+
+        let press = release_test_bind(BoundAction::Press(Action::CloseWindow));
+        let release = release_test_bind(BoundAction::Release(Action::ToggleOverview));
+        let both = release_test_bind(BoundAction::Both {
+            press: Action::CloseWindow,
+            release: Action::ToggleOverview,
+        });
+
+        state
+            .clarion
+            .pending_release_binds
+            .insert(release_test_code(), release.clone());
+        state
+            .clarion
+            .pending_mouse_release_binds
+            .insert(0x110, press.clone());
+        state
+            .clarion
+            .pending_mouse_release_binds
+            .insert(0x111, release);
+        state
+            .clarion
+            .pending_tablet_release_binds
+            .insert(0x14b, both);
+
+        state.cancel_interrupted_release_binds();
+
+        assert!(state.clarion.pending_release_binds.is_empty());
+        assert_eq!(state.clarion.pending_mouse_release_binds.len(), 1);
+        assert!(state
+            .clarion
+            .pending_mouse_release_binds
+            .contains_key(&0x110));
+        assert_eq!(state.clarion.pending_tablet_release_binds.len(), 1);
+    }
 }
 
 #[cfg(test)]
@@ -7274,7 +8876,10 @@ mod launcher_key_tests {
         let bind = launcher_key_bind(Some(Keysym::F4), Modifiers::empty()).unwrap();
         assert_eq!(
             bind.action,
-            Action::Spawn(vec!["clarion-shell-msg".into(), "launcher".into()])
+            BoundAction::Press(Action::Spawn(vec![
+                "clarion-shell-msg".into(),
+                "launcher".into()
+            ]))
         );
         assert!(!bind.repeat && !bind.allow_when_locked && bind.allow_inhibiting);
         for modifiers in [

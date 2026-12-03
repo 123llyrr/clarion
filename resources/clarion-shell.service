@@ -9,6 +9,10 @@ Before=xdg-desktop-autostart.target
 Type=notify
 NotifyAccess=all
 TimeoutStartSec=30s
+# Path rasterization needs a window-sized intermediate plus a 4x MSAA texture
+# of the same size. Clarion only paints paths in popup silhouettes and Dock
+# folder labels, so one sample keeps that transient cost at a quarter.
+Environment=ZED_PATH_SAMPLE_COUNT=1
 ExecStart=clarion-shell --monitor=0
 Restart=on-failure
 RestartSec=2s

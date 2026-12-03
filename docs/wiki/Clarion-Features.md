@@ -221,6 +221,29 @@ The equivalent KDL option is `overview { style "stage"; }` (default) or
 `overview { style "strip"; }`. Style changes retain zoom, shadows and animation
 parameters. With animations disabled, overview transitions switch directly between endpoints.
 
+## Stage Manager
+
+Stage Manager keeps one workspace on screen but only one window on stage. The
+focused window fills the workspace at its real size, and the other windows of
+that workspace wait in a floating rail on the left edge. The rail is hidden
+until the pointer approaches the edge, then slides out with live thumbnails;
+click one to switch windows; the rail animates the switch. Every thumbnail is a
+uniformly scaled copy of the window's on-screen rect, so narrow windows stay
+narrow. When the strip is taller than 70% of the working area it becomes an
+infinite ring: the cards at the top and bottom edges fade out, and the wheel or
+Up/Down scrolls it, wrapping around at either end. Nothing is scaled, no wallpaper or pointer
+coordinates move, and the overview/Expo/spread still present every window.
+
+Enable it in the settings center's **调度中心** page or with:
+
+```kdl
+overview {
+    stage-manager {
+        on
+    }
+}
+```
+
 Hot corners are configured in the `gestures` section:
 
 ```kdl
@@ -232,14 +255,15 @@ gestures {
 }
 ```
 
-By default the bottom-left hot corner opens the clarion-settings GUI.
+By default the bottom-left hot corner opens the system settings application.
 
 ## clarion-settings
 
-`clarion-settings` is a graphical settings panel (egui-based) that talks to the compositor over IPC.
-It provides a dashboard, layout/animation/appearance toggles, hot corner configuration, output
-management, and a KDL config editor with syntax highlighting. It is started automatically on login
-(or from the bottom-left hot corner) and toggles via its Unix socket.
+`clarion-settings` is the native GPUI settings application. It talks to the Shell for
+preferences and to the compositor over IPC for live state. It provides appearance, Dock, menu bar,
+accessibility, window effects, layout, keyboard, trackpad, mission control, display management and
+an About This Computer page with the preferences and configuration file paths. It is started from
+the system menu, the control center or `clarion-shell-msg preferences`.
 
 ## IPC
 

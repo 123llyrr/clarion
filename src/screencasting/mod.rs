@@ -239,9 +239,12 @@ impl State {
                 }
 
                 let main_start = elements.len();
-                mapped.render_for_screen_cast(renderer, scale, &mut |elem| {
-                    elements.push(CastRenderElement::from(elem))
-                });
+                mapped.render_for_screen_cast(
+                    renderer,
+                    scale,
+                    RenderTarget::Screencast,
+                    &mut |elem| elements.push(CastRenderElement::from(elem)),
+                );
 
                 let cursor_data =
                     CursorData::compute(&elements, main_start, pointer_location, scale);
@@ -508,20 +511,6 @@ impl Clarion {
         }
     }
 
-    pub fn refresh_mapped_cast_window_rules(&mut self) {
-        // O(N^2) but should be fine since there aren't many casts usually.
-        self.layout.with_windows_mut(|mapped, _| {
-            let id = mapped.id().get();
-            // Find regardless of cast.is_active.
-            let value = self
-                .casting
-                .casts
-                .iter()
-                .any(|cast| cast.target == (CastTarget::Window { id }));
-            mapped.set_is_window_cast_target(value);
-        });
-    }
-
     pub fn refresh_mapped_cast_outputs(&mut self) {
         let mut seen = HashSet::new();
         let mut output_changed = vec![];
@@ -751,7 +740,7 @@ impl Clarion {
             }
 
             let main_start = elements.len();
-            mapped.render_for_screen_cast(renderer, scale, &mut |elem| {
+            mapped.render_for_screen_cast(renderer, scale, RenderTarget::Screencast, &mut |elem| {
                 elements.push(CastRenderElement::from(elem))
             });
 

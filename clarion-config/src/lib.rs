@@ -59,6 +59,7 @@ pub mod misc;
 pub mod output;
 pub mod recent_windows;
 pub mod renderer;
+pub mod scale;
 pub mod schema;
 pub mod utils;
 pub mod window_rule;
@@ -575,6 +576,16 @@ fn read_config_file_bounded(path: &Path, limit: usize) -> io::Result<String> {
     Ok(text)
 }
 
+fn resolve_xkb_file_path(base: &Path, file: &str) -> PathBuf {
+    let path = PathBuf::from(file);
+    if let Ok(rest) = path.strip_prefix("~") {
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home).join(rest);
+        }
+    }
+    base.join(path)
+}
+
 impl Config {
     /// Returns the renderer backend specified in the config, if any.
     pub fn renderer_backend(&self) -> Option<RendererBackendConfig> {
@@ -672,7 +683,13 @@ impl Config {
             },
         );
 
-        let includes = includes.take().0;
+        let mut includes = includes.take().0;
+        if let Some(file) = config.borrow().input.keyboard.xkb.file.clone() {
+            includes.push(resolve_xkb_file_path(
+                path.parent().unwrap_or_else(|| Path::new("")),
+                &file,
+            ));
+        }
         let include_errors = include_errors.take().0;
         let config = part
             .map(|_| config.take())
@@ -901,6 +918,39 @@ mod tests {
     }
 
     #[test]
+    fn stage_manager_defaults_and_parses() {
+        let default = Config::parse_mem("").unwrap().overview.stage_manager;
+        assert!(!default.on);
+        let stage = Config::parse_mem(
+            r#"
+            overview {
+                stage-manager {
+                    on
+                }
+            }
+            "#,
+        )
+        .unwrap()
+        .overview
+        .stage_manager;
+        assert!(stage.on);
+        let off = Config::parse_mem(
+            r#"
+            overview {
+                stage-manager {
+                    off
+                }
+            }
+            "#,
+        )
+        .unwrap()
+        .overview
+        .stage_manager;
+        assert!(!off.on);
+
+    }
+
+    #[test]
     fn overview_style_merges_by_field_across_includes() {
         let directory = tempfile::tempdir().unwrap();
         let base = "overview { style \"strip\"; zoom 0.37; backdrop-color \"#123456\"; workspace-shadow { off; }; }\nanimations { off; overview-open-close { duration-ms 713; }; window-close { custom-shader \"retained shader\"; }; }\n";
@@ -943,6 +993,15 @@ mod tests {
         Config::parse_mem(text)
             .map_err(miette::Report::new)
             .unwrap()
+    }
+
+    #[test]
+    fn xkb_file_is_watched_as_an_include() {
+        let res = Config::parse(
+            Path::new("/tmp/clarion-config.kdl"),
+            "input {\n keyboard {\n  xkb {\n   file \"keymap.xkb\"\n  }\n }\n}",
+        );
+        assert!(res.includes.contains(&PathBuf::from("/tmp/keymap.xkb")));
     }
 
     #[test]
@@ -1219,6 +1278,10 @@ mod tests {
                     top-right
                     bottom-left
                     bottom-right
+                    top-left-action "expo"
+                    top-right-action "window-spread"
+                    bottom-left-action "settings"
+                    bottom-right-action "none"
                 }
             }
 
@@ -1496,6 +1559,7 @@ mod tests {
                             vertical: None,
                         },
                     ),
+                    pinch_sensitivity: None,
                 },
                 mouse: Mouse {
                     off: false,
@@ -1671,6 +1735,18 @@ mod tests {
                                 top_right: true,
                                 bottom_left: true,
                                 bottom_right: true,
+                                top_left_action: Some(
+                                    Expo,
+                                ),
+                                top_right_action: Some(
+                                    WindowSpread,
+                                ),
+                                bottom_left_action: Some(
+                                    Settings,
+                                ),
+                                bottom_right_action: Some(
+                                    None,
+                                ),
                             },
                         ),
                         layout: None,
@@ -1963,6 +2039,12 @@ mod tests {
                     b: 0.25,
                     a: 1.0,
                 },
+                fullscreen_backdrop_color: Color {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 1.0,
+                },
                 dim_inactive: false,
                 dim_factor: 0.85,
                 rounding: 0.0,
@@ -2202,6 +2284,10 @@ mod tests {
                     top_right: false,
                     bottom_left: false,
                     bottom_right: false,
+                    top_left_action: None,
+                    top_right_action: None,
+                    bottom_left_action: None,
+                    bottom_right_action: None,
                 },
             },
             overview: Overview {
@@ -2231,6 +2317,9 @@ mod tests {
                         b: 0.0,
                         a: 0.3137255,
                     },
+                },
+                stage_manager: StageManager {
+                    on: false,
                 },
             },
             environment: Environment(
@@ -2422,6 +2511,7 @@ mod tests {
                         },
                     ),
                     scroll_factor: None,
+                    pinch_sensitivity: None,
                     tiled_state: None,
                     background_effect: BackgroundEffectRule {
                         liquid_glass: None,
@@ -2507,8 +2597,11 @@ mod tests {
                                 COMPOSITOR,
                             ),
                         },
-                        action: ToggleKeyboardShortcutsInhibit,
+                        action: Press(
+                            ToggleKeyboardShortcutsInhibit,
+                        ),
                         repeat: true,
+                        pass_through: None,
                         cooldown: None,
                         allow_when_locked: false,
                         allow_inhibiting: false,
@@ -2527,8 +2620,11 @@ mod tests {
                                 SHIFT | COMPOSITOR,
                             ),
                         },
-                        action: ToggleKeyboardShortcutsInhibit,
+                        action: Press(
+                            ToggleKeyboardShortcutsInhibit,
+                        ),
                         repeat: true,
+                        pass_through: None,
                         cooldown: None,
                         allow_when_locked: false,
                         allow_inhibiting: false,
@@ -2543,12 +2639,15 @@ mod tests {
                                 COMPOSITOR,
                             ),
                         },
-                        action: Spawn(
-                            [
-                                "alacritty",
-                            ],
+                        action: Press(
+                            Spawn(
+                                [
+                                    "alacritty",
+                                ],
+                            ),
                         ),
                         repeat: true,
+                        pass_through: None,
                         cooldown: None,
                         allow_when_locked: true,
                         allow_inhibiting: true,
@@ -2563,8 +2662,11 @@ mod tests {
                                 COMPOSITOR,
                             ),
                         },
-                        action: CloseWindow,
+                        action: Press(
+                            CloseWindow,
+                        ),
                         repeat: true,
+                        pass_through: None,
                         cooldown: None,
                         allow_when_locked: false,
                         allow_inhibiting: true,
@@ -2581,8 +2683,11 @@ mod tests {
                                 SHIFT | COMPOSITOR,
                             ),
                         },
-                        action: FocusMonitorLeft,
+                        action: Press(
+                            FocusMonitorLeft,
+                        ),
                         repeat: true,
+                        pass_through: None,
                         cooldown: None,
                         allow_when_locked: false,
                         allow_inhibiting: true,
@@ -2597,10 +2702,13 @@ mod tests {
                                 SHIFT | COMPOSITOR,
                             ),
                         },
-                        action: FocusMonitor(
-                            "eDP-1",
+                        action: Press(
+                            FocusMonitor(
+                                "eDP-1",
+                            ),
                         ),
                         repeat: true,
+                        pass_through: None,
                         cooldown: None,
                         allow_when_locked: false,
                         allow_inhibiting: true,
@@ -2615,8 +2723,11 @@ mod tests {
                                 CTRL | SHIFT | COMPOSITOR,
                             ),
                         },
-                        action: MoveWindowToMonitorRight,
+                        action: Press(
+                            MoveWindowToMonitorRight,
+                        ),
                         repeat: true,
+                        pass_through: None,
                         cooldown: None,
                         allow_when_locked: false,
                         allow_inhibiting: true,
@@ -2631,10 +2742,13 @@ mod tests {
                                 CTRL | ALT | COMPOSITOR,
                             ),
                         },
-                        action: MoveWindowToMonitor(
-                            "eDP-1",
+                        action: Press(
+                            MoveWindowToMonitor(
+                                "eDP-1",
+                            ),
                         ),
                         repeat: true,
+                        pass_through: None,
                         cooldown: None,
                         allow_when_locked: false,
                         allow_inhibiting: true,
@@ -2649,10 +2763,13 @@ mod tests {
                                 CTRL | ALT | COMPOSITOR,
                             ),
                         },
-                        action: MoveColumnToMonitor(
-                            "DP-1",
+                        action: Press(
+                            MoveColumnToMonitor(
+                                "DP-1",
+                            ),
                         ),
                         repeat: true,
+                        pass_through: None,
                         cooldown: None,
                         allow_when_locked: false,
                         allow_inhibiting: true,
@@ -2667,8 +2784,11 @@ mod tests {
                                 COMPOSITOR,
                             ),
                         },
-                        action: ConsumeWindowIntoColumn,
+                        action: Press(
+                            ConsumeWindowIntoColumn,
+                        ),
                         repeat: true,
+                        pass_through: None,
                         cooldown: None,
                         allow_when_locked: false,
                         allow_inhibiting: true,
@@ -2683,12 +2803,15 @@ mod tests {
                                 COMPOSITOR,
                             ),
                         },
-                        action: FocusWorkspace(
-                            Index(
-                                1,
+                        action: Press(
+                            FocusWorkspace(
+                                Index(
+                                    1,
+                                ),
                             ),
                         ),
                         repeat: true,
+                        pass_through: None,
                         cooldown: None,
                         allow_when_locked: false,
                         allow_inhibiting: true,
@@ -2703,12 +2826,15 @@ mod tests {
                                 SHIFT | COMPOSITOR,
                             ),
                         },
-                        action: FocusWorkspace(
-                            Name(
-                                "workspace-1",
+                        action: Press(
+                            FocusWorkspace(
+                                Name(
+                                    "workspace-1",
+                                ),
                             ),
                         ),
                         repeat: true,
+                        pass_through: None,
                         cooldown: None,
                         allow_when_locked: false,
                         allow_inhibiting: true,
@@ -2723,10 +2849,13 @@ mod tests {
                                 SHIFT | COMPOSITOR,
                             ),
                         },
-                        action: Quit(
-                            true,
+                        action: Press(
+                            Quit(
+                                true,
+                            ),
                         ),
                         repeat: true,
+                        pass_through: None,
                         cooldown: None,
                         allow_when_locked: false,
                         allow_inhibiting: false,
@@ -2739,8 +2868,11 @@ mod tests {
                                 COMPOSITOR,
                             ),
                         },
-                        action: FocusWorkspaceDown,
+                        action: Press(
+                            FocusWorkspaceDown,
+                        ),
                         repeat: true,
+                        pass_through: None,
                         cooldown: Some(
                             150ms,
                         ),
@@ -2757,10 +2889,13 @@ mod tests {
                                 ALT | SUPER,
                             ),
                         },
-                        action: SpawnSh(
-                            "pkill orca || exec orca",
+                        action: Press(
+                            SpawnSh(
+                                "pkill orca || exec orca",
+                            ),
                         ),
                         repeat: true,
+                        pass_through: None,
                         cooldown: None,
                         allow_when_locked: true,
                         allow_inhibiting: true,
@@ -2817,6 +2952,7 @@ mod tests {
                 deactivate_unfocused_windows: false,
                 skip_cursor_only_updates_during_vrr: false,
                 disable_10bit_output: false,
+                nested_show_host_cursor: false,
                 renderer: None,
             },
             workspaces: [
@@ -2878,14 +3014,17 @@ mod tests {
                                 ALT,
                             ),
                         },
-                        action: MruAdvance {
-                            direction: Forward,
-                            scope: None,
-                            filter: Some(
-                                All,
-                            ),
-                        },
+                        action: Press(
+                            MruAdvance {
+                                direction: Forward,
+                                scope: None,
+                                filter: Some(
+                                    All,
+                                ),
+                            },
+                        ),
                         repeat: true,
+                        pass_through: None,
                         cooldown: None,
                         allow_when_locked: false,
                         allow_inhibiting: true,
@@ -2900,14 +3039,17 @@ mod tests {
                                 ALT,
                             ),
                         },
-                        action: MruAdvance {
-                            direction: Forward,
-                            scope: None,
-                            filter: Some(
-                                AppId,
-                            ),
-                        },
+                        action: Press(
+                            MruAdvance {
+                                direction: Forward,
+                                scope: None,
+                                filter: Some(
+                                    AppId,
+                                ),
+                            },
+                        ),
                         repeat: true,
+                        pass_through: None,
                         cooldown: None,
                         allow_when_locked: false,
                         allow_inhibiting: true,
@@ -2922,16 +3064,19 @@ mod tests {
                                 SUPER,
                             ),
                         },
-                        action: MruAdvance {
-                            direction: Forward,
-                            scope: Some(
-                                Output,
-                            ),
-                            filter: Some(
-                                All,
-                            ),
-                        },
+                        action: Press(
+                            MruAdvance {
+                                direction: Forward,
+                                scope: Some(
+                                    Output,
+                                ),
+                                filter: Some(
+                                    All,
+                                ),
+                            },
+                        ),
                         repeat: true,
+                        pass_through: None,
                         cooldown: None,
                         allow_when_locked: false,
                         allow_inhibiting: true,
@@ -2942,6 +3087,31 @@ mod tests {
             renderer: None,
         }
         "#,
+        );
+    }
+
+    #[test]
+    fn parses_pinch_sensitivity() {
+        let config = Config::parse_mem(
+            r#"
+            input {
+                touchpad {
+                    pinch-sensitivity 1.8
+                }
+            }
+            window-rule {
+                pinch-sensitivity 1.2
+            }
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            config.input.touchpad.pinch_sensitivity,
+            Some(FloatOrInt(1.8))
+        );
+        assert_eq!(
+            config.window_rules[0].pinch_sensitivity,
+            Some(FloatOrInt(1.2))
         );
     }
 }

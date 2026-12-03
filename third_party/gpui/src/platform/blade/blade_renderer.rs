@@ -374,14 +374,85 @@ pub struct BladeRenderer {
     atlas_sampler: gpu::Sampler,
     #[cfg(target_os = "macos")]
     core_video_texture_cache: CVMetalTextureCache,
-    path_intermediate_texture: gpu::Texture,
-    path_intermediate_texture_view: gpu::TextureView,
-    path_intermediate_msaa_texture: Option<gpu::Texture>,
-    path_intermediate_msaa_texture_view: Option<gpu::TextureView>,
+    /// Path rasterization targets, allocated on the first frame that actually
+    /// draws a path. Most windows (desktops, bars, Docks) paint quads and
+    /// sprites only, so allocating them per window wasted up to two
+    /// full-window textures each.
+    path_intermediate: Option<PathIntermediate>,
     rendering_parameters: RenderingParameters,
+    /// `destroy` releases the Vulkan surface; late platform callbacks (a queued
+    /// resize, a stale frame) keep the renderer reachable and must not touch it.
+    destroyed: bool,
+}
+
+/// The path rasterization targets: a plain texture, plus an optional MSAA
+/// texture that resolves into it. Both are window-sized, so the renderer
+/// allocates them on demand rather than per window.
+struct PathIntermediate {
+    texture: gpu::Texture,
+    view: gpu::TextureView,
+    msaa: Option<(gpu::Texture, gpu::TextureView)>,
+}
+
+impl PathIntermediate {
+    fn new(
+        gpu: &gpu::Context,
+        format: gpu::TextureFormat,
+        size: gpu::Extent,
+        sample_count: u32,
+    ) -> Self {
+        let (texture, view) =
+            create_path_intermediate_texture(gpu, format, size.width, size.height);
+        let msaa =
+            create_msaa_texture_if_needed(gpu, format, size.width, size.height, sample_count);
+        Self {
+            texture,
+            view,
+            msaa,
+        }
+    }
+
+    fn destroy(self, gpu: &gpu::Context) {
+        gpu.destroy_texture(self.texture);
+        gpu.destroy_texture_view(self.view);
+        if let Some((msaa_texture, msaa_view)) = self.msaa {
+            gpu.destroy_texture(msaa_texture);
+            gpu.destroy_texture_view(msaa_view);
+        }
+    }
 }
 
 impl BladeRenderer {
+    fn ensure_path_intermediate(&mut self) {
+        if self.path_intermediate.is_some() {
+            return;
+        }
+        self.path_intermediate = Some(PathIntermediate::new(
+            &self.gpu,
+            self.surface.info().format,
+            self.surface_config.size,
+            self.rendering_parameters.path_sample_count,
+        ));
+        if std::env::var_os("GPUI_TEXTURE_TRACE").is_some() {
+            let per_pixel = u64::from(self.surface.info().format.block_info().size);
+            let size = self.surface_config.size;
+            let bytes = u64::from(size.width) * u64::from(size.height) * per_pixel;
+            eprintln!(
+                "[gpui-texture] path-intermediate {}x{} samples={} {:.1} MiB",
+                size.width,
+                size.height,
+                self.rendering_parameters.path_sample_count,
+                bytes as f64 / (1024.0 * 1024.0),
+            );
+        }
+    }
+
+    fn free_path_intermediate(&mut self) {
+        if let Some(intermediate) = self.path_intermediate.take() {
+            intermediate.destroy(&self.gpu);
+        }
+    }
+
     pub fn new<I: raw_window_handle::HasWindowHandle + raw_window_handle::HasDisplayHandle>(
         context: &BladeContext,
         window: &I,
@@ -392,11 +463,17 @@ impl BladeRenderer {
         let surface_config = gpu::SurfaceConfig {
             size: config.size,
             usage: gpu::TextureUsage::TARGET,
-            display_sync: gpu::DisplaySync::Recent,
+            display_sync: display_sync(),
             color_space: gpu::ColorSpace::Srgb,
             allow_exclusive_full_screen: false,
             transparent: config.transparent,
         };
+        if std::env::var_os("GPUI_TEXTURE_TRACE").is_some() {
+            eprintln!(
+                "[gpui-surface] {}x{}",
+                config.size.width, config.size.height
+            );
+        }
         let surface = context
             .gpu
             .create_surface_configured(window, surface_config)
@@ -427,22 +504,6 @@ impl BladeRenderer {
             ..Default::default()
         });
 
-        let (path_intermediate_texture, path_intermediate_texture_view) =
-            create_path_intermediate_texture(
-                &context.gpu,
-                surface.info().format,
-                config.size.width,
-                config.size.height,
-            );
-        let (path_intermediate_msaa_texture, path_intermediate_msaa_texture_view) =
-            create_msaa_texture_if_needed(
-                &context.gpu,
-                surface.info().format,
-                config.size.width,
-                config.size.height,
-                rendering_parameters.path_sample_count,
-            )
-            .unzip();
         if let Some(started) = started {
             eprintln!(
                 "GPUI startup: surface_ms={:.3} pipelines_ms={:.3} renderer_ms={:.3}",
@@ -473,11 +534,9 @@ impl BladeRenderer {
             atlas_sampler,
             #[cfg(target_os = "macos")]
             core_video_texture_cache,
-            path_intermediate_texture,
-            path_intermediate_texture_view,
-            path_intermediate_msaa_texture,
-            path_intermediate_msaa_texture_view,
+            path_intermediate: None,
             rendering_parameters,
+            destroyed: false,
         })
     }
 
@@ -519,6 +578,9 @@ impl BladeRenderer {
     }
 
     fn update_drawable_size_impl(&mut self, size: Size<DevicePixels>, always_resize: bool) {
+        if self.destroyed {
+            return;
+        }
         let gpu_size = gpu::Extent {
             width: size.width.0 as u32,
             height: size.height.0 as u32,
@@ -530,39 +592,16 @@ impl BladeRenderer {
             self.surface_config.size = gpu_size;
             self.gpu
                 .reconfigure_surface(&mut self.surface, self.surface_config);
-            self.gpu.destroy_texture(self.path_intermediate_texture);
-            self.gpu
-                .destroy_texture_view(self.path_intermediate_texture_view);
-            if let Some(msaa_texture) = self.path_intermediate_msaa_texture {
-                self.gpu.destroy_texture(msaa_texture);
-            }
-            if let Some(msaa_view) = self.path_intermediate_msaa_texture_view {
-                self.gpu.destroy_texture_view(msaa_view);
-            }
-            let (path_intermediate_texture, path_intermediate_texture_view) =
-                create_path_intermediate_texture(
-                    &self.gpu,
-                    self.surface.info().format,
-                    gpu_size.width,
-                    gpu_size.height,
-                );
-            self.path_intermediate_texture = path_intermediate_texture;
-            self.path_intermediate_texture_view = path_intermediate_texture_view;
-            let (path_intermediate_msaa_texture, path_intermediate_msaa_texture_view) =
-                create_msaa_texture_if_needed(
-                    &self.gpu,
-                    self.surface.info().format,
-                    gpu_size.width,
-                    gpu_size.height,
-                    self.rendering_parameters.path_sample_count,
-                )
-                .unzip();
-            self.path_intermediate_msaa_texture = path_intermediate_msaa_texture;
-            self.path_intermediate_msaa_texture_view = path_intermediate_msaa_texture_view;
+            // The next frame reallocates it at the new size, and only if that
+            // frame draws a path.
+            self.free_path_intermediate();
         }
     }
 
     pub fn update_transparency(&mut self, transparent: bool) {
+        if self.destroyed {
+            return;
+        }
         if transparent != self.surface_config.transparent {
             self.wait_for_gpu();
             self.surface_config.transparent = transparent;
@@ -617,21 +656,19 @@ impl BladeRenderer {
         width: f32,
         height: f32,
     ) {
-        self.command_encoder
-            .init_texture(self.path_intermediate_texture);
-        if let Some(msaa_texture) = self.path_intermediate_msaa_texture {
+        self.ensure_path_intermediate();
+        let intermediate = self.path_intermediate.as_ref().expect("just allocated");
+        self.command_encoder.init_texture(intermediate.texture);
+        let target = if let Some((msaa_texture, msaa_view)) = intermediate.msaa {
             self.command_encoder.init_texture(msaa_texture);
-        }
-
-        let target = if let Some(msaa_view) = self.path_intermediate_msaa_texture_view {
             gpu::RenderTarget {
                 view: msaa_view,
                 init_op: gpu::InitOp::Clear(gpu::TextureColor::TransparentBlack),
-                finish_op: gpu::FinishOp::ResolveTo(self.path_intermediate_texture_view),
+                finish_op: gpu::FinishOp::ResolveTo(intermediate.view),
             }
         } else {
             gpu::RenderTarget {
-                view: self.path_intermediate_texture_view,
+                view: intermediate.view,
                 init_op: gpu::InitOp::Clear(gpu::TextureColor::TransparentBlack),
                 finish_op: gpu::FinishOp::Store,
             }
@@ -672,24 +709,33 @@ impl BladeRenderer {
     }
 
     pub fn destroy(&mut self) {
+        if self.destroyed {
+            return;
+        }
+        self.destroyed = true;
         self.wait_for_gpu();
         self.atlas.destroy();
         self.gpu.destroy_sampler(self.atlas_sampler);
         self.instance_belt.destroy(&self.gpu);
         self.gpu.destroy_command_encoder(&mut self.command_encoder);
         self.gpu.destroy_surface(&mut self.surface);
-        self.gpu.destroy_texture(self.path_intermediate_texture);
-        self.gpu
-            .destroy_texture_view(self.path_intermediate_texture_view);
-        if let Some(msaa_texture) = self.path_intermediate_msaa_texture {
-            self.gpu.destroy_texture(msaa_texture);
-        }
-        if let Some(msaa_view) = self.path_intermediate_msaa_texture_view {
-            self.gpu.destroy_texture_view(msaa_view);
-        }
+        self.free_path_intermediate();
     }
 
     pub fn draw(&mut self, scene: &Scene) {
+        if self.destroyed {
+            return;
+        }
+        // A driver can refuse to install the window's swapchain (NVIDIA's
+        // Wayland WSI intermittently answers `vkCreateSwapchainKHR` with
+        // `VK_SUBOPTIMAL_KHR` and no handle on fullscreen surfaces). Retry
+        // with a backoff and skip the frame until a swapchain exists, instead
+        // of letting the window creation abort the process.
+        self.gpu.recover_surface(&mut self.surface);
+        if !self.surface.has_swapchain() {
+            return;
+        }
+
         self.command_encoder.start();
         self.atlas.before_frame(&mut self.command_encoder);
 
@@ -800,7 +846,11 @@ impl BladeRenderer {
                         0,
                         &ShaderPathsData {
                             globals,
-                            t_sprite: self.path_intermediate_texture_view,
+                            t_sprite: self
+                                .path_intermediate
+                                .as_ref()
+                                .expect("paths were just rasterized")
+                                .view,
                             s_sprite: self.atlas_sampler,
                             b_path_sprites: instance_buf,
                         },
@@ -1036,6 +1086,20 @@ fn create_msaa_texture_if_needed(
     );
 
     Some((texture_msaa, texture_view_msaa))
+}
+
+/// Swapchain presentation sync for every window, overridable so the swapchain's
+/// image count can be measured without a rebuild. `Recent` (the upstream
+/// default) asks for MAILBOX and three images but leaves `max_image_count` at
+/// zero, so a driver may allocate a fourth, full-window-sized image per window;
+/// `block` asks for FIFO, which drivers size to the minimum. `tear` asks for
+/// IMMEDIATE at two images and tears.
+fn display_sync() -> gpu::DisplaySync {
+    match std::env::var("ZED_DISPLAY_SYNC").as_deref() {
+        Ok("block" | "fifo") => gpu::DisplaySync::Block,
+        Ok("tear" | "immediate") => gpu::DisplaySync::Tear,
+        _ => gpu::DisplaySync::Recent,
+    }
 }
 
 /// A set of parameters that can be set using a corresponding environment variable.

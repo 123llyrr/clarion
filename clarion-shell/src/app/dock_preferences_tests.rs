@@ -184,8 +184,38 @@ fn window_app_ids_match_desktop_file_shapes_across_compositors() {
     }
     // Distinct applications never collapse into one another.
     window.app_id = Some("org.gnome.Nautilus".into());
-    assert!(!super::window_matches_app_id(&window, "org.gnome.Calculator.desktop"));
+    assert!(!super::window_matches_app_id(
+        &window,
+        "org.gnome.Calculator.desktop"
+    ));
     assert!(!super::window_matches_app_id(&window, "dolphin.desktop"));
+}
+
+#[test]
+fn startup_wm_class_matches_toolkit_specific_app_ids() {
+    let mut window = window();
+    window.app_id = Some("mihomo-party".into());
+    let app = clarion_launcher::catalog::DesktopApp {
+        id: "clash-party.desktop".into(),
+        name: "Clash Party".into(),
+        description: String::new(),
+        generic_name: String::new(),
+        desktop_file: std::path::PathBuf::from("/usr/share/applications/clash-party.desktop"),
+        keywords: Vec::new(),
+        categories: Vec::new(),
+        category: AppCategory::Other,
+        icon_path: None,
+        icon_name: None,
+        startup_wm_class: Some("mihomo-party".into()),
+        mime_types: Vec::new(),
+        actions: Vec::new(),
+    };
+    assert!(
+        super::window_matches_app(&window, &app),
+        "the desktop entry's StartupWMClass names the running window"
+    );
+    // The desktop file id alone still does not match that window.
+    assert!(!super::window_matches_app_id(&window, &app.id));
 }
 
 #[test]
@@ -198,9 +228,15 @@ fn unresolved_windows_group_by_application_rather_than_window_id() {
     second.app_id = Some("com.example.Gadget".into());
     let unrelated = window();
     // Two windows from the same unknown application share one Dock tile...
-    assert_eq!(super::synthetic_dock_id(&first), super::synthetic_dock_id(&second));
+    assert_eq!(
+        super::synthetic_dock_id(&first),
+        super::synthetic_dock_id(&second)
+    );
     // ...and an unrelated application keeps its own.
-    assert_ne!(super::synthetic_dock_id(&first), super::synthetic_dock_id(&unrelated));
+    assert_ne!(
+        super::synthetic_dock_id(&first),
+        super::synthetic_dock_id(&unrelated)
+    );
     // A window with no app id falls back to its own id.
     let mut anonymous = window();
     anonymous.app_id = None;
@@ -781,8 +817,7 @@ fn dock_order_drops_unknown_ids_and_unpinning_prunes_the_saved_arrangement(
     let host = cx
         .update(|cx| testing::test_host(cx, fixture.catalog.clone(), fixture.environment.clone()));
     host.update(cx, |host, cx| {
-        host.prefs.pinned_app_ids =
-            Some(vec!["alpha.desktop".into(), "beta.desktop".into()]);
+        host.prefs.pinned_app_ids = Some(vec!["alpha.desktop".into(), "beta.desktop".into()]);
         host.handle(
             Action::DockOrder(vec![
                 "beta.desktop".into(),
@@ -802,7 +837,9 @@ fn dock_order_drops_unknown_ids_and_unpinning_prunes_the_saved_arrangement(
         );
         assert_eq!(host.pinned(), ["beta.desktop", "alpha.desktop"]);
     });
-    host.update(cx, |host, cx| host.handle(Action::PinApp("beta.desktop".into()), cx));
+    host.update(cx, |host, cx| {
+        host.handle(Action::PinApp("beta.desktop".into()), cx)
+    });
     cx.run_until_parked();
     host.read_with(cx, |host, _| {
         assert_eq!(
@@ -832,5 +869,695 @@ fn acting_on_a_dock_menu_item_dismisses_the_menu(cx: &mut TestAppContext) {
         host.read_with(cx, |host, _| {
             assert!(host.panel.is_none(), "a Dock menu item left the menu open");
         });
+    }
+}
+
+#[gpui::test]
+fn an_idle_prefetch_keeps_its_window_frames_warm(cx: &mut TestAppContext) {
+    use crate::thumbnails::Event;
+
+    let fixture = Fixture::new();
+    let host = cx
+        .update(|cx| testing::test_host(cx, fixture.catalog.clone(), fixture.environment.clone()));
+    host.update(cx, |host, _| {
+        host.prefs.pinned_app_ids = Some(vec!["beta.desktop".into()]);
+        host.desktop.windows = vec![window()];
+    });
+    host.update(cx, |host, cx| {
+        host.apply(Action::PrefetchDockThumbnails("beta.desktop".into()), cx)
+    });
+    let generation = host.read_with(cx, |host, _| {
+        assert_eq!(host.thumbnail_targets, vec![42]);
+        host.thumbnail_generation
+    });
+    host.update(cx, |host, cx| {
+        host.thumbnail_event(
+            Event::Frame {
+                generation,
+                id: 42,
+                frame: crate::thumbnails::ThumbnailFrame::solid(2, 2, [255, 0, 0, 255]),
+            },
+            cx,
+        )
+    });
+    host.read_with(cx, |host, _| assert!(host.thumbnails.contains_key(&42)));
+
+    // The pointer left before the preview opened. The frame stays decoded so
+    // the next hover can paint immediately; only a closed window evicts it.
+    cx.background_executor
+        .advance_clock(std::time::Duration::from_millis(1300));
+    cx.run_until_parked();
+    host.read_with(cx, |host, _| {
+        assert!(host.panel.is_none());
+        assert_eq!(host.thumbnail_targets, vec![42]);
+        assert!(host.thumbnails.contains_key(&42));
+    });
+}
+
+#[gpui::test]
+fn a_dynamic_popup_keeps_the_geometry_of_the_output_that_owns_it(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    let host = cx
+        .update(|cx| testing::test_host(cx, fixture.catalog.clone(), fixture.environment.clone()));
+    let primary = cx.update(|cx| {
+        testing::open_dock(&host, cx);
+        testing::output_name(&host, cx)
+    });
+    let secondary = format!("zz-{primary}");
+    cx.update(|cx| testing::register_output_sized(&host, &secondary, 1600., 1000., cx));
+    host.update(cx, |host, _| {
+        host.prefs.pinned_app_ids = Some(vec!["beta.desktop".into()]);
+        host.desktop.windows = vec![window()];
+    });
+    host.update(cx, |host, cx| {
+        host.apply(
+            Action::DockHover {
+                output: secondary.clone(),
+                hovered: true,
+            },
+            cx,
+        );
+        host.apply(
+            Action::HoverDock {
+                output: secondary.clone(),
+                id: "beta.desktop".into(),
+            },
+            cx,
+        );
+    });
+    let popup = cx.update(|cx| testing::popup(&host, cx));
+    // The test platform stores a resize as the live window bounds without
+    // emitting a configure, so read the bounds rather than the cached viewport.
+    let window_size = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            popup
+                .update(cx, |_, window, _| window.bounds().size)
+                .expect("the preview window is alive")
+        })
+    };
+    assert_eq!(window_size(cx), size(px(1600.), px(1000.)));
+
+    // Thumbnail and state events call `changed` while the card is open. That
+    // refresh must keep the preview on its own output's coordinate system
+    // instead of resizing it to the keyboard-focused monitor.
+    host.update(cx, |host, cx| host.changed(cx));
+    assert_eq!(
+        window_size(cx),
+        size(px(1600.), px(1000.)),
+        "a state refresh must not resize the popup to the focused output"
+    );
+}
+
+#[gpui::test]
+fn a_hover_preview_lands_on_the_monitor_whose_dock_reported_the_hover(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    let host = cx
+        .update(|cx| testing::test_host(cx, fixture.catalog.clone(), fixture.environment.clone()));
+    let primary = cx.update(|cx| {
+        testing::open_dock(&host, cx);
+        testing::output_name(&host, cx)
+    });
+    let secondary = format!("zz-{primary}");
+    cx.update(|cx| testing::register_output(&host, &secondary, cx));
+    host.update(cx, |host, _| {
+        host.prefs.pinned_app_ids = Some(vec!["beta.desktop".into()]);
+        host.desktop.windows = vec![window()];
+    });
+    host.update(cx, |host, cx| {
+        host.apply(
+            Action::DockHover {
+                output: secondary.clone(),
+                hovered: true,
+            },
+            cx,
+        );
+        host.apply(
+            Action::HoverDock {
+                output: secondary.clone(),
+                id: "beta.desktop".into(),
+            },
+            cx,
+        );
+    });
+    let opened = cx.update(|cx| {
+        testing::popup(&host, cx)
+            .read_with(cx, |view, _| view.output().to_owned())
+            .expect("the preview window is alive")
+    });
+    assert_eq!(
+        opened, secondary,
+        "the preview must follow the Dock that owns the pointer, not the focused output"
+    );
+    host.read_with(cx, |host, _| {
+        assert_eq!(host.panel_output.as_deref(), Some(secondary.as_str()));
+        assert!(host.dock_hover_popup);
+        assert!(host.dock_hover_tile);
+    });
+}
+
+#[gpui::test]
+fn the_dock_losing_the_pointer_after_opening_keeps_the_preview(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    let host = cx
+        .update(|cx| testing::test_host(cx, fixture.catalog.clone(), fixture.environment.clone()));
+    host.update(cx, |host, _| {
+        host.prefs.pinned_app_ids = Some(vec!["beta.desktop".into()]);
+        host.desktop.windows = vec![window()];
+    });
+    host.update(cx, |host, cx| {
+        host.apply(
+            Action::DockHover {
+                output: "fixture".into(),
+                hovered: true,
+            },
+            cx,
+        );
+        host.apply(
+            Action::HoverDock {
+                output: "fixture".into(),
+                id: "beta.desktop".into(),
+            },
+            cx,
+        );
+    });
+    // The preview surface now covers the Dock, so the Dock reports that the
+    // pointer left it. That handoff must not dismiss the preview that just
+    // opened underneath the same pointer.
+    host.update(cx, |host, cx| {
+        host.apply(
+            Action::DockHover {
+                output: "fixture".into(),
+                hovered: false,
+            },
+            cx,
+        )
+    });
+    host.read_with(cx, |host, _| {
+        assert!(host.dock_hover_popup, "the preview stays open");
+        assert_eq!(host.panel, Some(super::Panel::Dock("beta.desktop".into())));
+    });
+}
+
+#[gpui::test]
+fn a_system_heartbeat_does_not_repaint_the_dock(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    let host = cx
+        .update(|cx| testing::test_host(cx, fixture.catalog.clone(), fixture.environment.clone()));
+    let window = cx.update(|cx| testing::open_dock(&host, cx));
+    let view = window.root(cx).expect("the Dock view is alive");
+    cx.run_until_parked();
+    let before = view.read_with(cx, |view, _| view.render_count);
+
+    // The clock/battery heartbeat updates the bar and desktop but not the Dock.
+    cx.update(|cx| {
+        host.update(cx, |host, cx| {
+            host.system.clock = "23:59".into();
+            host.changed_inner(cx, false);
+        })
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        view.read_with(cx, |view, _| view.render_count),
+        before,
+        "a clock-only update must not rebuild the Dock row"
+    );
+
+    // A real state change still repaints it.
+    cx.update(|cx| host.update(cx, |host, cx| host.changed(cx)));
+    cx.run_until_parked();
+    assert!(
+        view.read_with(cx, |view, _| view.render_count) > before,
+        "Dock-relevant changes still repaint the row"
+    );
+}
+
+#[gpui::test]
+fn a_service_event_does_not_repaint_the_dock(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    let host = cx
+        .update(|cx| testing::test_host(cx, fixture.catalog.clone(), fixture.environment.clone()));
+    let window = cx.update(|cx| testing::open_dock(&host, cx));
+    let view = window.root(cx).expect("the Dock view is alive");
+    cx.run_until_parked();
+    let before = view.read_with(cx, |view, _| view.render_count);
+
+    cx.update(|cx| {
+        host.update(cx, |host, cx| {
+            host.service_event(
+                crate::services::Event::History {
+                    entries: Vec::new(),
+                    paused: false,
+                    available: true,
+                },
+                cx,
+            )
+        })
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        view.read_with(cx, |view, _| view.render_count),
+        before,
+        "notification, tray and clipboard events do not paint the Dock"
+    );
+
+    cx.update(|cx| host.update(cx, |host, cx| host.changed(cx)));
+    cx.run_until_parked();
+    assert!(
+        view.read_with(cx, |view, _| view.render_count) > before,
+        "real Dock-relevant changes still repaint it"
+    );
+}
+
+#[gpui::test]
+fn a_bottom_dock_surface_reaches_the_screen_edge(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    let host = cx
+        .update(|cx| testing::test_host(cx, fixture.catalog.clone(), fixture.environment.clone()));
+    let window = cx.update(|cx| testing::open_dock(&host, cx));
+    let (width, height) = host.read_with(cx, |host, _| {
+        let view = host.outputs.values().next().expect("test output");
+        (view.width, view.height)
+    });
+    let metrics = host.read_with(cx, |host, _| host.dock_metrics(width, height));
+    let viewport = window
+        .update(cx, |_, window, _| window.viewport_size())
+        .expect("the Dock window is alive");
+    assert_eq!(
+        viewport.height,
+        px(metrics.surface_height + crate::app::panels::DOCK_EDGE_GAP),
+        "the bottom surface includes the hoverable gap below the tray"
+    );
+}
+
+#[gpui::test]
+fn a_long_tick_gap_refreshes_every_surface(cx: &mut TestAppContext) {
+    use std::time::Instant;
+
+    let fixture = Fixture::new();
+    let host = cx
+        .update(|cx| testing::test_host(cx, fixture.catalog.clone(), fixture.environment.clone()));
+    let before = host.read_with(cx, |host, _| host.revision);
+    host.update(cx, |host, cx| {
+        // The event loop was suspended for a while (screen blank, lock or
+        // system sleep); the first tick after resuming must repaint every
+        // layer surface instead of trusting the state from before the pause.
+        host.last_tick = Instant::now() - std::time::Duration::from_secs(5);
+        host.tick(cx);
+    });
+    host.read_with(cx, |host, _| {
+        assert!(
+            host.revision > before,
+            "a resumed shell must refresh its surfaces once"
+        );
+    });
+}
+
+#[gpui::test]
+fn dock_hover_tracks_each_output_independently(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    let host = cx
+        .update(|cx| testing::test_host(cx, fixture.catalog.clone(), fixture.environment.clone()));
+    host.update(cx, |host, cx| {
+        host.apply(
+            Action::DockHover {
+                output: "left".into(),
+                hovered: true,
+            },
+            cx,
+        );
+        host.apply(
+            Action::DockHover {
+                output: "right".into(),
+                hovered: true,
+            },
+            cx,
+        );
+    });
+    host.read_with(cx, |host, _| {
+        assert!(host.dock_hover);
+        assert!(host.dock_hover_outputs.contains("left"));
+        assert!(host.dock_hover_outputs.contains("right"));
+    });
+    host.update(cx, |host, cx| {
+        host.apply(
+            Action::DockHover {
+                output: "left".into(),
+                hovered: false,
+            },
+            cx,
+        )
+    });
+    host.read_with(cx, |host, _| {
+        assert!(host.dock_hover, "the right Dock still owns the pointer");
+        assert!(!host.dock_hover_outputs.contains("left"));
+    });
+    host.update(cx, |host, cx| {
+        host.apply(
+            Action::DockHover {
+                output: "right".into(),
+                hovered: false,
+            },
+            cx,
+        )
+    });
+    host.read_with(cx, |host, _| assert!(!host.dock_hover));
+}
+
+#[gpui::test]
+fn hover_preview_requires_the_named_output_to_be_hovered(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    let host = cx
+        .update(|cx| testing::test_host(cx, fixture.catalog.clone(), fixture.environment.clone()));
+    host.update(cx, |host, cx| {
+        host.prefs.pinned_app_ids = Some(vec!["beta.desktop".into()]);
+        host.desktop.windows = vec![window()];
+        host.apply(
+            Action::DockHover {
+                output: "left".into(),
+                hovered: true,
+            },
+            cx,
+        );
+        host.apply(
+            Action::HoverDock {
+                output: "right".into(),
+                id: "beta.desktop".into(),
+            },
+            cx,
+        );
+    });
+    host.read_with(cx, |host, _| {
+        assert!(
+            host.panel.is_none(),
+            "a hover preview cannot open on an output that does not own the pointer"
+        );
+    });
+}
+
+#[gpui::test]
+fn prefetching_dock_thumbnails_does_not_open_the_menu(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    let host = cx
+        .update(|cx| testing::test_host(cx, fixture.catalog.clone(), fixture.environment.clone()));
+    host.update(cx, |host, _| {
+        host.prefs.pinned_app_ids = Some(vec!["beta.desktop".into()]);
+        host.desktop.windows = vec![window()];
+    });
+    host.update(cx, |host, cx| {
+        host.apply(Action::PrefetchDockThumbnails("beta.desktop".into()), cx)
+    });
+    let generation = host.read_with(cx, |host, _| {
+        assert!(host.panel.is_none(), "prefetch must not open a preview");
+        assert!(!host.dock_hover_popup);
+        assert_eq!(host.thumbnail_targets, vec![42]);
+        host.thumbnail_generation
+    });
+
+    // Opening the preview after the prefetch switches the same targets to a
+    // live stream; the warmed frames are already in the cache.
+    host.update(cx, |host, cx| {
+        host.apply(
+            Action::DockHover {
+                output: "fixture".into(),
+                hovered: true,
+            },
+            cx,
+        );
+        host.apply(
+            Action::HoverDock {
+                output: "fixture".into(),
+                id: "beta.desktop".into(),
+            },
+            cx,
+        )
+    });
+    host.read_with(cx, |host, _| {
+        assert!(host.thumbnail_live);
+        assert_eq!(host.thumbnail_targets, vec![42]);
+        assert!(host.thumbnail_generation >= generation);
+    });
+}
+
+#[gpui::test]
+fn hovering_a_dock_app_opens_its_window_menu(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    let host = cx
+        .update(|cx| testing::test_host(cx, fixture.catalog.clone(), fixture.environment.clone()));
+    host.update(cx, |host, _| {
+        host.prefs.pinned_app_ids = Some(vec!["beta.desktop".into()]);
+        host.desktop.windows = vec![window()];
+    });
+    host.update(cx, |host, cx| {
+        host.apply(
+            Action::DockHover {
+                output: "fixture".into(),
+                hovered: true,
+            },
+            cx,
+        );
+        host.apply(
+            Action::HoverDock {
+                output: "fixture".into(),
+                id: "beta.desktop".into(),
+            },
+            cx,
+        )
+    });
+    host.read_with(cx, |host, _| {
+        assert_eq!(host.panel, Some(super::Panel::Dock("beta.desktop".into())));
+        assert!(host.dock_hover_popup);
+        assert!(host.dock_hover_tile);
+        assert_eq!(host.thumbnail_targets, vec![42]);
+    });
+
+    // Moving the pointer off the tile keeps the card up but releases the
+    // magnified icon.
+    host.update(cx, |host, cx| {
+        host.handle(Action::DockPreviewTile(false), cx)
+    });
+    cx.run_until_parked();
+    host.read_with(cx, |host, _| {
+        assert!(!host.dock_hover_tile);
+        assert!(
+            host.panel.is_some(),
+            "leaving the tile does not close the preview"
+        );
+    });
+    host.update(cx, |host, cx| {
+        host.handle(Action::DockPreviewTile(true), cx)
+    });
+    cx.run_until_parked();
+    host.read_with(cx, |host, _| assert!(host.dock_hover_tile));
+
+    // A right-click on the previewed tile swaps the preview for the click
+    // menu instead of closing both: the panel stays, now hover-unmanaged.
+    host.update(cx, |host, cx| {
+        host.handle(Action::Panel(super::Panel::Dock("beta.desktop".into())), cx)
+    });
+    cx.run_until_parked();
+    host.read_with(cx, |host, _| {
+        assert_eq!(host.panel, Some(super::Panel::Dock("beta.desktop".into())));
+        assert!(!host.dock_hover_popup);
+        assert!(!host.dock_hover_tile);
+    });
+}
+
+#[gpui::test]
+fn minimized_windows_do_not_request_capture(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    let host = cx
+        .update(|cx| testing::test_host(cx, fixture.catalog.clone(), fixture.environment.clone()));
+    host.update(cx, |host, _| {
+        host.prefs.pinned_app_ids = Some(vec!["beta.desktop".into()]);
+        let mut minimized = window();
+        minimized.is_minimized = true;
+        host.desktop.windows = vec![minimized];
+    });
+    host.update(cx, |host, cx| host.sync_dock_thumbnails(cx));
+    host.read_with(cx, |host, _| {
+        assert!(host.thumbnail_targets.is_empty());
+    });
+    host.update(cx, |host, cx| {
+        host.apply(
+            Action::DockHover {
+                output: "fixture".into(),
+                hovered: true,
+            },
+            cx,
+        );
+        host.apply(
+            Action::HoverDock {
+                output: "fixture".into(),
+                id: "beta.desktop".into(),
+            },
+            cx,
+        )
+    });
+    host.read_with(cx, |host, _| {
+        assert!(host.thumbnail_targets.is_empty());
+        assert!(matches!(host.panel, Some(super::Panel::Dock(_))));
+    });
+}
+
+#[gpui::test]
+fn thumbnail_frames_fill_the_cache_and_stale_frames_are_dropped(cx: &mut TestAppContext) {
+    use crate::thumbnails::Event;
+
+    let fixture = Fixture::new();
+    let host = cx
+        .update(|cx| testing::test_host(cx, fixture.catalog.clone(), fixture.environment.clone()));
+    host.update(cx, |host, _| {
+        host.thumbnail_targets = vec![42];
+        host.thumbnail_generation = 7;
+    });
+    host.update(cx, |host, cx| {
+        host.thumbnail_event(
+            Event::Frame {
+                generation: 7,
+                id: 42,
+                frame: crate::thumbnails::ThumbnailFrame::solid(2, 2, [255, 0, 0, 255]),
+            },
+            cx,
+        )
+    });
+    let first = host.read_with(cx, |host, _| {
+        host.thumbnails
+            .get(&42)
+            .expect("the first frame is stored")
+            .clone()
+    });
+
+    // A late frame from the previous menu generation must not replace it.
+    host.update(cx, |host, cx| {
+        host.thumbnail_event(
+            Event::Frame {
+                generation: 6,
+                id: 42,
+                frame: crate::thumbnails::ThumbnailFrame::solid(2, 2, [0, 0, 255, 255]),
+            },
+            cx,
+        )
+    });
+    host.read_with(cx, |host, _| {
+        assert!(std::sync::Arc::ptr_eq(
+            &first,
+            host.thumbnails.get(&42).unwrap()
+        ));
+    });
+
+    // A frame for a window outside the current target set is dropped too.
+    host.update(cx, |host, _| host.thumbnail_targets.clear());
+    host.update(cx, |host, cx| {
+        host.thumbnail_event(
+            Event::Frame {
+                generation: 7,
+                id: 42,
+                frame: crate::thumbnails::ThumbnailFrame::solid(2, 2, [0, 255, 0, 255]),
+            },
+            cx,
+        )
+    });
+    host.read_with(cx, |host, _| {
+        assert!(std::sync::Arc::ptr_eq(
+            &first,
+            host.thumbnails.get(&42).unwrap()
+        ));
+    });
+
+    host.update(cx, |host, cx| {
+        host.thumbnail_event(
+            Event::Unavailable {
+                reason: "test".into(),
+            },
+            cx,
+        )
+    });
+    host.update(cx, |host, cx| {
+        host.thumbnail_event(Event::Closed { id: 42 }, cx)
+    });
+    host.read_with(cx, |host, _| {
+        assert!(host.thumbnails_unavailable);
+        assert!(!host.thumbnails.contains_key(&42));
+    });
+}
+
+#[test]
+fn open_applications_stay_in_the_row_when_the_dock_folds() {
+    let mut apps: Vec<super::DockApp> = (0..12)
+        .map(|index| super::DockApp {
+            id: format!("pinned-{index}.desktop"),
+            name: format!("Pinned {index}"),
+            icon: None,
+            windows: if index >= 9 {
+                vec![window()]
+            } else {
+                Vec::new()
+            },
+            pinned: true,
+        })
+        .collect();
+    apps.push(super::DockApp {
+        id: "recent.desktop".into(),
+        name: "Recent".into(),
+        icon: None,
+        windows: Vec::new(),
+        pinned: false,
+    });
+
+    let counts = super::dock_app_counts(&apps);
+    assert_eq!(counts, (3, 9, 0, 1), "three open and nine closed pins");
+    let mut metrics =
+        crate::dock_motion::DockMetrics::new(apps.len(), 64., 1.45, true, true, false, 640., 700.);
+    metrics.restrict_overflow(counts.0, counts.1, counts.2, counts.3);
+    assert!(
+        metrics.hidden_apps > 0,
+        "the row is too short for every pin"
+    );
+
+    let visible: Vec<String> = super::dock_display_apps(&apps, &metrics)
+        .iter()
+        .map(|app| app.id.clone())
+        .collect();
+    let hidden = super::dock_hidden_apps(&apps, &metrics);
+    assert_eq!(hidden.len(), metrics.hidden_apps);
+
+    for index in 9..12 {
+        let id = format!("pinned-{index}.desktop");
+        assert!(
+            visible.contains(&id),
+            "the open application {id} keeps its slot"
+        );
+        assert!(
+            !hidden.contains(&id),
+            "the open application {id} never folds"
+        );
+    }
+    assert!(
+        hidden.iter().all(|id| id != "pinned-11.desktop"),
+        "the open tail of the pinned group stays visible"
+    );
+    assert!(
+        hidden.iter().any(|id| id.starts_with("pinned-")),
+        "a closed pinned application is what the drawer holds"
+    );
+}
+
+#[gpui::test]
+fn a_notification_click_brings_the_running_application_back(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    let host = cx
+        .update(|cx| testing::test_host(cx, fixture.catalog.clone(), fixture.environment.clone()));
+    let (backend, received) = super::backend::Backend::test_channel(8);
+    host.update(cx, |host, _| host.backend = backend);
+    host.update(cx, |host, cx| {
+        host.desktop.windows = vec![window()];
+        host.focus_app_named("beta", cx);
+    });
+    cx.run_until_parked();
+    match received.try_recv().expect("the click focuses a window") {
+        super::backend::Command::Action(super::CoreAction::FocusWindow { id }) => {
+            assert_eq!(id, 42, "the running window is brought back, not relaunched");
+        }
+        command => panic!("a notification click did not focus the app: {command:?}"),
     }
 }

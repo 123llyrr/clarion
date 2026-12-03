@@ -44,11 +44,17 @@ pub struct EventStreamState {
     /// State of the overview.
     pub overview: OverviewState,
 
+    /// State of Stage Manager.
+    pub stage_manager: StageManagerState,
+
     /// State of the config.
     pub config: ConfigState,
 
     /// State of screencasts.
     pub casts: CastsState,
+
+    /// State of the touchpad toggle.
+    pub touchpad: TouchpadState,
 
     /// Session-wide reduced-motion preference, shared by all Shell instances.
     pub reduced_motion: ReducedMotionState,
@@ -82,6 +88,13 @@ pub struct OverviewState {
     pub is_open: bool,
 }
 
+/// Stage Manager state communicated over the event stream.
+#[derive(Debug, Default)]
+pub struct StageManagerState {
+    /// Whether the compositor's Stage Manager toggle is on.
+    pub on: bool,
+}
+
 /// The config state communicated over the event stream.
 #[derive(Debug, Default)]
 pub struct ConfigState {
@@ -101,6 +114,16 @@ pub struct CastsState {
 pub struct ReducedMotionState {
     /// `None` until a Shell or accessibility client initializes the preference.
     pub enabled: Option<bool>,
+}
+
+/// Touchpad toggle state communicated over the event stream.
+#[derive(Debug, Default)]
+pub struct TouchpadState {
+    /// Whether the touchpad toggle is on.
+    ///
+    /// This only reflects [`Action::ToggleTouchpad`](crate::Action::ToggleTouchpad).
+    /// Hardware and `input { touchpad { off; } }` are not included.
+    pub on: bool,
 }
 
 impl EventStreamStatePart for ReducedMotionState {
@@ -127,8 +150,10 @@ impl EventStreamStatePart for EventStreamState {
         events.extend(self.windows.replicate());
         events.extend(self.keyboard_layouts.replicate());
         events.extend(self.overview.replicate());
+        events.extend(self.stage_manager.replicate());
         events.extend(self.config.replicate());
         events.extend(self.casts.replicate());
+        events.extend(self.touchpad.replicate());
         events.extend(self.reduced_motion.replicate());
         events
     }
@@ -138,8 +163,10 @@ impl EventStreamStatePart for EventStreamState {
         let event = self.windows.apply(event)?;
         let event = self.keyboard_layouts.apply(event)?;
         let event = self.overview.apply(event)?;
+        let event = self.stage_manager.apply(event)?;
         let event = self.config.apply(event)?;
         let event = self.casts.apply(event)?;
+        let event = self.touchpad.apply(event)?;
         let event = self.reduced_motion.apply(event)?;
         Some(event)
     }
@@ -309,6 +336,20 @@ impl EventStreamStatePart for OverviewState {
     }
 }
 
+impl EventStreamStatePart for StageManagerState {
+    fn replicate(&self) -> Vec<Event> {
+        vec![Event::StageManagerChanged { on: self.on }]
+    }
+
+    fn apply(&mut self, event: Event) -> Option<Event> {
+        match event {
+            Event::StageManagerChanged { on } => self.on = on,
+            event => return Some(event),
+        }
+        None
+    }
+}
+
 impl EventStreamStatePart for ConfigState {
     fn replicate(&self) -> Vec<Event> {
         vec![Event::ConfigLoaded {
@@ -344,6 +385,22 @@ impl EventStreamStatePart for CastsState {
             Event::CastStopped { stream_id } => {
                 let cast = self.casts.remove(&stream_id);
                 cast.expect("stopped cast was missing from the map");
+            }
+            event => return Some(event),
+        }
+        None
+    }
+}
+
+impl EventStreamStatePart for TouchpadState {
+    fn replicate(&self) -> Vec<Event> {
+        vec![Event::TouchpadToggled { on: self.on }]
+    }
+
+    fn apply(&mut self, event: Event) -> Option<Event> {
+        match event {
+            Event::TouchpadToggled { on } => {
+                self.on = on;
             }
             event => return Some(event),
         }

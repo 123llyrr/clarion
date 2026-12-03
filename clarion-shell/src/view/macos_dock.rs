@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Floating macOS Dock. The shadow canvas is outside the tray's layout budget.
-use super::*;
 use super::dock_folder::FolderEntryDrag;
+use super::*;
 
 /// Hover tooltip text size.
 const TOOLTIP_TEXT_SIZE: f32 = 13.;
@@ -14,10 +14,26 @@ const TOOLTIP_MAX_W: f32 = 220.;
 /// How long the pointer must rest on an icon before its name appears. macOS
 /// waits instead of showing the label the moment the pointer arrives.
 pub(super) const TOOLTIP_DELAY: std::time::Duration = std::time::Duration::from_secs(1);
+/// Start fetching window thumbnails as soon as the pointer has rested long
+/// enough to mean a preview. The popup follows later, so the first frames are
+/// usually ready and the cards do not open on their loading placeholders.
+/// Keeping 500ms of lead time leaves room for a cold capture session, while
+/// 300ms of rest still filters out tiles the pointer merely crosses.
+pub(super) const PREFETCH_DELAY: std::time::Duration = std::time::Duration::from_millis(300);
+/// The hover preview itself waits a little longer. Apps with open windows
+/// suppress the tooltip entirely, so the preview is the only hover result;
+/// the rest also leaves a quick secondary click to the Dock.
+pub(super) const PREVIEW_DELAY: std::time::Duration = std::time::Duration::from_millis(600);
 /// The gap between the hovered tile and its label. Magnification lifts and
 /// widens the icon, so the label clears the enlarged tile rather than touching
 /// its resting edge.
 const TOOLTIP_GAP: f32 = 14.;
+
+/// A hover preview owns the pointer on exactly one output. Every other Dock
+/// keeps its own resting hover state instead of magnifying the same app.
+pub(super) fn hover_preview_on_output(host: &ViewState, output: &str) -> bool {
+    host.dock_hover_popup && host.panel_output.as_deref() == Some(output)
+}
 
 fn utility_icon(name: &'static str) -> Option<PathBuf> {
     static ICONS: std::sync::OnceLock<std::collections::HashMap<&'static str, PathBuf>> =
@@ -115,10 +131,10 @@ fn folder_tile_icon(
     open: bool,
     p: Palette,
 ) -> AnyElement {
-    use crate::desktop_icons::{icon, rotated_icon, DesktopIconKind};
     let Some(folder) = folder else {
-        return icon(DesktopIconKind::Folder, size);
+        return crate::file_icons::icon(None, true, &[], size, 0.);
     };
+    let tags = crate::file_icons::tags(&folder.path);
     let entries = folder
         .snapshot
         .as_ref()
@@ -152,34 +168,96 @@ fn folder_tile_icon(
             .into_any_element();
     }
     if folder.display == crate::preferences::FolderDisplay::Folder || entries.is_empty() {
-        return icon(DesktopIconKind::Folder, size);
+        // The pinned folder itself always reads as a folder, with its own
+        // tags on the corner — and the theme's place emblem when it is one of
+        // the well-known directories (Downloads, Pictures, the home folder).
+        // Theme folder artwork carries transparent margins, so a stack's
+        // front card would dwarf it next to the same row: draw the plain
+        // folder a little larger, still centred inside the tile.
+        // The enlarged artwork is pinned to the tile's centre rather than laid
+        // out in a flex row, so a bigger box cannot be shrunk to the tile.
+        let grow = size * 1.08;
+        return div()
+            .relative()
+            .size(px(size))
+            .child(
+                div()
+                    .absolute()
+                    .left(px((size - grow) / 2.))
+                    .top(px((size - grow) / 2.))
+                    .child(crate::file_icons::icon(
+                        Some(&folder.path),
+                        true,
+                        &tags,
+                        grow,
+                        0.,
+                    )),
+            )
+            .into_any_element();
     }
+    let picked = folder_preview_entries(entries);
     let mut stack = div().relative().w(px(size)).h(px(size));
-    let mut picked = folder_preview_entries(entries);
-    picked.reverse();
-    let artwork_size = size;
-    for (layer, entry) in picked.into_iter().enumerate() {
-        let offset = layer as f32 * 0.03;
-        let kind = match entry.kind {
-            crate::dock_folder::FolderEntryKind::Directory => DesktopIconKind::Folder,
-            crate::dock_folder::FolderEntryKind::Application => DesktopIconKind::Application,
-            crate::dock_folder::FolderEntryKind::Image => DesktopIconKind::Image,
-            crate::dock_folder::FolderEntryKind::Document => DesktopIconKind::Document,
-        };
-        let angle = match layer {
-            0 => -16.,
-            1 => 8.,
-            _ => 14.,
-        };
+    for card in folder_stack_layout(picked.len(), size) {
+        let entry = picked[card.entry];
+        let is_dir = entry.kind == crate::dock_folder::FolderEntryKind::Directory;
         stack = stack.child(
             div()
                 .absolute()
-                .left(px(size * offset))
-                .top(px(size * offset))
-                .child(rotated_icon(kind, angle, artwork_size)),
+                .left(px(card.left))
+                .top(px(card.top))
+                .opacity(card.opacity)
+                .child(crate::file_icons::icon(
+                    Some(&entry.path),
+                    is_dir,
+                    &entry.tags,
+                    card.size,
+                    card.angle,
+                )),
         );
     }
     stack.into_any_element()
+}
+
+/// One card of the folded stack, painted back to front.
+pub(super) struct StackCard {
+    /// Index into the preview list; the first entry ends up on top.
+    pub entry: usize,
+    pub angle: f32,
+    pub left: f32,
+    pub top: f32,
+    pub size: f32,
+    /// How solid the card paints; cards further back fade into the pile.
+    pub opacity: f32,
+}
+
+/// The three depths of the folded deck, front to back. Each card is a little
+/// smaller, dimmer and more turned than the one in front, so the pile reads as
+/// receding towards an upper-right vanishing point. The front stays upright.
+const STACK_SCALES: [f32; 3] = [0.85, 0.78, 0.71];
+const STACK_ANGLES: [f32; 3] = [0., -20., -40.];
+const STACK_OPACITY: [f32; 3] = [1., 0.86, 0.70];
+
+/// A small deck, not a spiral: up to three cards at `0°`, `-20°` and `-40°`,
+/// each one behind riding up and to the right while shrinking and fading, like
+/// a hand of cards seen in perspective.
+pub(super) fn folder_stack_layout(count: usize, size: f32) -> Vec<StackCard> {
+    let count = count.min(3);
+    let mut cards = Vec::with_capacity(count);
+    // Paint the deepest card first; the front card is the last child.
+    for index in (0..count).rev() {
+        let depth = index as f32;
+        let card = size * STACK_SCALES[index];
+        let shift = depth * size * 0.055;
+        cards.push(StackCard {
+            entry: index,
+            angle: STACK_ANGLES[index],
+            left: (size - card) / 2. + shift,
+            top: (size - card) / 2. - shift,
+            size: card,
+            opacity: STACK_OPACITY[index],
+        });
+    }
+    cards
 }
 
 fn dock_separator(vertical: bool, dark: bool) -> Div {
@@ -263,14 +341,34 @@ pub(super) struct DockGeometry {
     pub trash_start: f32,
 }
 
+/// The overflow badge steps aside slowly enough to read as a hand-off to the
+/// drawer: the shared response frequency settles this fade in about a fifth of
+/// a second, which is far too quick next to the drawer's own zoom.
+const BADGE_FADE_FREQUENCY: f64 = 6.5;
+
 /// Local to the Dock view: pointer packets never rebuild the top bar, catalog,
 /// or other outputs. The next render consumes the most recent packet once.
 pub(super) struct DockViewMotion {
     pub(super) epoch: std::time::Instant,
     pub(super) hovered: bool,
     pub(super) pointer_target: Option<f32>,
+    /// The last animation-clock sample. A long frame gap (display wake, GPU
+    /// hitch) is clamped so the springs do not fast-forward to their target in
+    /// one visible frame.
+    pub(super) last_animation: Option<std::time::Duration>,
+    /// Raw wall time at the previous Dock render. A long gap means the next
+    /// hover frame is the one that has to absorb a display/GPU wake.
+    pub(super) last_raw: Option<std::time::Duration>,
+    /// The magnification strength from the last painted frame. A fresh entry
+    /// may snap the magnifier centre only when the row is at rest; otherwise
+    /// an already magnified row would jump to the new pointer position.
+    pub(super) last_strength: f32,
     /// The geometry of the last rendered row.
     pub(super) geometry: DockGeometry,
+    /// The overflow tile's count badge, which fades out while its drawer is
+    /// open and comes back once the drawer has folded away.
+    pub(super) overflow_badge: crate::dock_motion::Motion,
+    pub(super) overflow_badge_target: f32,
     /// The pending press, if the pointer is still down on a tile.
     pub(super) press: Option<DockPress>,
     /// The pinned application being dragged.
@@ -288,11 +386,18 @@ pub(super) struct DockViewMotion {
     /// The tile the pointer just entered and the elapsed instant it entered,
     /// waiting out `TOOLTIP_DELAY` before the label appears.
     pub(super) tooltip_armed: Option<(String, std::time::Duration)>,
+    /// The app whose tile the pointer is resting on, waiting out
+    /// `PREVIEW_DELAY` before its window preview opens.
+    pub(super) preview_armed: Option<(String, std::time::Duration)>,
+    /// Set once the thumbnail prefetch has been requested for the currently
+    /// armed preview, so the 500ms stage fires only once.
+    pub(super) preview_prefetched: bool,
     /// The app tile that would accept the file currently being dragged.
     pub(super) drag_accept: Option<String>,
     /// A folder from outside the Dock is hovering the tray and the Dock is
     /// holding open an extra folder slot for it.
-    pub(super) folder_drop_active: bool,    /// The reserved slot should show the folder placeholder. It stays true
+    pub(super) folder_drop_active: bool,
+    /// The reserved slot should show the folder placeholder. It stays true
     /// while the drag remains over the Dock, including over apps or the
     /// shifted trash, until the drag leaves or ends.
     pub(super) folder_drop_visible: bool,
@@ -312,6 +417,10 @@ pub(super) struct DockViewMotion {
     /// seeds the snapshot: without this gate a shell restart would replay a
     /// batch of false arrivals for folders that were already pinned.
     pub(super) folders_seeded: bool,
+    /// The folder whose fan panel was open as the previous render saw it. When
+    /// the fan finishes retracting and the panel closes, the tile replays its
+    /// grow-in so the icon does not pop in on the frame the panel disappears.
+    pub(super) folder_fan_root: Option<std::path::PathBuf>,
     /// Resting slot layout fingerprints. The idle geometry (used for the
     /// strip bounds and drawer mapping) only changes with the metrics; every
     /// magnification frame reuses the cached sample instead of re-running the
@@ -360,15 +469,79 @@ impl DockViewMotion {
     /// Follow the pointer to a new magnification target. Both element hover
     /// moves and the drag paths drive this, so undefined transitions must not
     /// re-snap from a resting pointer.
+    /// The animation clock advances by at most one short frame per rendered
+    /// frame. Event timers keep the raw clock; only the visual springs use
+    /// this one, so a 150ms display-wake hitch cannot make the magnifier jump
+    /// from rest to nearly full size in a single frame.
+    /// Whether the next frame follows a long pause (display wake, system
+    /// sleep, or simply no Dock frame for a while).
+    pub(super) fn cold_frame(&mut self, raw: std::time::Duration) -> bool {
+        const COLD_GAP: std::time::Duration = std::time::Duration::from_millis(120);
+        let cold = self
+            .last_raw
+            .is_some_and(|last| raw.saturating_sub(last) > COLD_GAP);
+        self.last_raw = Some(raw);
+        cold
+    }
+
+    pub(super) fn animation_now(&mut self, raw: std::time::Duration) -> std::time::Duration {
+        const MAX_STEP: std::time::Duration = std::time::Duration::from_millis(32);
+        let now = match self.last_animation {
+            Some(last) if raw > last => last + (raw - last).min(MAX_STEP),
+            Some(last) => last,
+            None => raw,
+        };
+        self.last_animation = Some(now);
+        now
+    }
+
+    /// The first magnification frame after a cold gap is rendered at rest and
+    /// the spring starts on the following frame, so a slow wake frame does not
+    /// also carry the first visual step.
+    pub(super) fn needs_hover_prewarm(
+        cold: bool,
+        target: f32,
+        current_target: f32,
+        last_strength: f32,
+    ) -> bool {
+        cold && target > 0.5 && current_target < 0.5 && last_strength <= 0.001
+    }
+
     pub(super) fn point_at(&mut self, target: f32) -> bool {
         if self.pointer_target != Some(target) {
-            if self.pointer_target.is_none() {
+            if self.pointer_target.is_none() && self.last_strength <= 0.001 {
+                // A fresh entry starts at the pointer, but re-entering while
+                // the row is still magnified must glide from the old centre;
+                // snapping that row would move every enlarged icon at once.
                 self.pointer.snap(target);
             }
             self.pointer_target = Some(target);
             return true;
         }
         false
+    }
+
+    #[cfg(test)]
+    pub(super) fn pointer_value(&self, now: std::time::Duration) -> f32 {
+        self.pointer.sample(now).value
+    }
+
+    /// Apply a hover transition from the Dock's root element. The platform
+    /// window is authoritative: after the compositor clears pointer focus
+    /// (blanking, lock, output resume), a cached element hover must not keep
+    /// re-arming the magnifier while the window itself reports no pointer.
+    /// Returns true when the hover state changed.
+    pub(super) fn pointer_hover(
+        &mut self,
+        element_hovered: bool,
+        window_hovered: bool,
+        position: f32,
+    ) -> bool {
+        if element_hovered && window_hovered {
+            self.enter_hover(position)
+        } else {
+            self.clear_hover()
+        }
     }
 
     /// The single place hover magnification is torn down. Every exit path —
@@ -405,6 +578,12 @@ impl DockViewMotion {
         if std::mem::take(&mut self.folder_drop_visible) {
             changed = true;
         }
+        if self.preview_armed.take().is_some() {
+            changed = true;
+        }
+        if std::mem::take(&mut self.preview_prefetched) {
+            changed = true;
+        }
         changed
     }
 
@@ -419,6 +598,9 @@ impl DockViewMotion {
             epoch: std::time::Instant::now(),
             hovered: false,
             pointer_target: None,
+            last_animation: None,
+            last_raw: None,
+            last_strength: 0.,
             geometry: DockGeometry {
                 base: 0.,
                 folder_base: 0.,
@@ -429,6 +611,8 @@ impl DockViewMotion {
                 tray_cross_end: 0.,
                 trash_start: 0.,
             },
+            overflow_badge: crate::dock_motion::Motion::with_frequency(1., BADGE_FADE_FREQUENCY),
+            overflow_badge_target: 1.,
             press: None,
             drag: None,
             folder_press: None,
@@ -436,6 +620,8 @@ impl DockViewMotion {
             folder_reorder: std::collections::HashMap::new(),
             tooltip_name: None,
             tooltip_armed: None,
+            preview_armed: None,
+            preview_prefetched: false,
             drag_accept: None,
             folder_drop_active: false,
             folder_drop_visible: false,
@@ -444,6 +630,7 @@ impl DockViewMotion {
             folder_exiting: Vec::new(),
             folders_snapshot: Vec::new(),
             folders_seeded: false,
+            folder_fan_root: None,
             idle_fingerprint: None,
             idle_slots: std::rc::Rc::new(Vec::new()),
             hover_pulse: std::time::Instant::now(),
@@ -530,6 +717,54 @@ impl DockViewMotion {
             true
         }
     }
+    /// Arm or clear the hover preview for one app tile. The caller has already
+    /// checked that the app has windows and that no popup is open.
+    pub(super) fn hover_preview(&mut self, id: Option<&str>, now: std::time::Duration) {
+        match id {
+            Some(id) => {
+                if self
+                    .preview_armed
+                    .as_ref()
+                    .is_some_and(|(armed, _)| armed == id)
+                {
+                    return;
+                }
+                self.preview_armed = Some((id.to_owned(), now));
+                self.preview_prefetched = false;
+            }
+            None => {
+                self.preview_armed = None;
+                self.preview_prefetched = false;
+            }
+        }
+    }
+
+    /// Promote the armed preview to its thumbnail-prefetch stage. The popup
+    /// itself remains on the longer `PREVIEW_DELAY`.
+    pub(super) fn tick_prefetch(&mut self, now: std::time::Duration) -> Option<String> {
+        let (id, armed) = self.preview_armed.clone()?;
+        if self.preview_prefetched || now.saturating_sub(armed) < PREFETCH_DELAY {
+            return None;
+        }
+        self.preview_prefetched = true;
+        Some(id)
+    }
+
+    /// Promote an armed preview once its delay elapses. Returns the app id and
+    /// whether the view must keep requesting frames while the timer is pending.
+    pub(super) fn tick_preview(&mut self, now: std::time::Duration) -> (Option<String>, bool) {
+        let Some((id, armed)) = self.preview_armed.clone() else {
+            return (None, false);
+        };
+        if now.saturating_sub(armed) >= PREVIEW_DELAY {
+            self.preview_armed = None;
+            self.preview_prefetched = false;
+            (Some(id), false)
+        } else {
+            (None, true)
+        }
+    }
+
     /// Move the dragged application towards the slot under the pointer.
     pub(super) fn track_drag(&mut self, pointer: f32) {
         let Some(mut drag) = self.drag.take() else {
@@ -546,7 +781,11 @@ impl DockViewMotion {
         let mut insert = 0usize;
         for (index, _) in &remaining {
             // The dragged application leaves a hole at its own slot.
-            let slot = if *index < drag.insert { *index } else { *index + 1 };
+            let slot = if *index < drag.insert {
+                *index
+            } else {
+                *index + 1
+            };
             let center = geometry.base + slot as f32 * geometry.item + geometry.icon / 2.;
             if center < pointer {
                 insert = *index + 1;
@@ -742,6 +981,8 @@ pub(super) struct DockDrawerMotion {
     pub(super) reorder_y: std::collections::HashMap<String, crate::dock_motion::Motion>,
     /// Whether the pointer hovered a tile on the last rendered frame.
     pub(super) hovered: bool,
+    /// When this drawer window first painted, so the tiles can grow in.
+    pub(super) appeared_at: Option<std::time::Instant>,
 }
 
 impl DockDrawerMotion {
@@ -759,6 +1000,7 @@ impl DockDrawerMotion {
             reorder_x: std::collections::HashMap::new(),
             reorder_y: std::collections::HashMap::new(),
             hovered: false,
+            appeared_at: None,
         }
     }
     /// Record a press on a drawer tile. Only pinned applications reorder, the
@@ -872,8 +1114,7 @@ impl ShellView {
     /// truth — drag detection and the tray's `can_drop` both read this.
     fn folder_strip_main_range(&self) -> (f32, f32) {
         let geometry = &self.dock_motion.geometry;
-        let start = geometry.apps_end
-            + ((geometry.folder_base - geometry.apps_end) / 3.).max(0.);
+        let start = geometry.apps_end + ((geometry.folder_base - geometry.apps_end) / 3.).max(0.);
         (start, geometry.trash_start)
     }
 
@@ -893,11 +1134,7 @@ impl ShellView {
             return None;
         }
         let vertical = self.state.prefs.dock_position != DockPosition::Bottom;
-        let main = f32::from(if vertical {
-            position.y
-        } else {
-            position.x
-        });
+        let main = f32::from(if vertical { position.y } else { position.x });
         let id = self
             .dock_motion
             .drag_targets
@@ -934,7 +1171,7 @@ impl ShellView {
                     .unwrap_or(size(px(1200.), px(800.)));
                 (f32::from(bounds.width), f32::from(bounds.height))
             });
-        let apps = host.dock_apps();
+        let apps = host.dock_apps_ref();
         // Folder pin diff — every render compares the pinned list against
         // what the previous render saw. A fresh pin keys a grow-in slide; a
         // removal moves its folder into an exit ride so the slot lingers
@@ -1002,6 +1239,26 @@ impl ShellView {
                     }
                 }
             }
+            // The fan folds back into its tile and the panel closes. Let the
+            // folder artwork grow back from the placeholder shape instead of
+            // swapping in from the open control on a single frame.
+            let fan_root = match host.panel.as_ref() {
+                Some(Panel::DockFolder { root }) => Some(root.clone()),
+                _ => None,
+            };
+            if let Some(closed) = motion.folder_fan_root.take() {
+                if fan_root.as_ref() != Some(&closed)
+                    && !host.prefs.reduce_motion
+                    && host.dock_folders.iter().any(|folder| folder.path == closed)
+                {
+                    motion
+                        .folder_appear
+                        .entry(closed.to_string_lossy().into_owned())
+                        .or_insert_with(|| crate::dock_motion::Motion::new(0.))
+                        .retarget(1., now);
+                }
+            }
+            motion.folder_fan_root = fan_root;
             motion.folders_seeded = true;
             motion.folders_snapshot = host.dock_folders.clone();
         }
@@ -1020,9 +1277,29 @@ impl ShellView {
         );
         // The overflow tile folds only pinned applications, so the drawer never
         // hides a recent or running app behind the pinned group.
-        let (pinned, running, recent) = crate::app::dock_app_counts(&apps);
-        metrics.restrict_overflow(pinned, running, recent);
-        let now = self.dock_motion.epoch.elapsed();
+        let (pinned_running, pinned_idle, running, recent) = crate::app::dock_app_counts(apps);
+        metrics.restrict_overflow(pinned_running, pinned_idle, running, recent);
+        let raw_now = self.dock_motion.epoch.elapsed();
+        let cold_frame = self.dock_motion.cold_frame(raw_now);
+        let now = self.dock_motion.animation_now(raw_now);
+        // The drawer is the visible form of the hidden applications, so its
+        // tile's count badge steps aside for it and returns after it folds.
+        let drawer_open = matches!(host.panel, Some(Panel::DockOverflow { .. }))
+            && host.panel_output.as_deref() == Some(self.output.as_str());
+        let badge_target = if drawer_open { 0. } else { 1. };
+        if self.dock_motion.overflow_badge_target != badge_target {
+            let reduced = host.prefs.reduce_motion;
+            self.dock_motion.overflow_badge_target = badge_target;
+            if reduced {
+                self.dock_motion.overflow_badge.snap(badge_target);
+            } else {
+                self.dock_motion.overflow_badge.retarget(badge_target, now);
+            }
+        }
+        let badge_sample = self.dock_motion.overflow_badge.sample(now);
+        if badge_sample.active {
+            window.request_animation_frame();
+        }
         if !cx.has_active_drag() {
             if self.dock_drag_seen {
                 // An external drag ends in FileDropEvent::Exited, which carries
@@ -1040,17 +1317,18 @@ impl ShellView {
                 h.update(cx, |h, cx| h.handle(Action::FolderDropPreview(false), cx));
             }
         }
-        let folder_drop_target = if self.dock_motion.folder_drop_active
-            && self.dock_motion.folder_drop_visible
-        {
-            1.
-        } else {
-            0.
-        };
+        let folder_drop_target =
+            if self.dock_motion.folder_drop_active && self.dock_motion.folder_drop_visible {
+                1.
+            } else {
+                0.
+            };
         if host.prefs.reduce_motion {
             self.dock_motion.folder_drop.snap(folder_drop_target);
         } else {
-            self.dock_motion.folder_drop.retarget(folder_drop_target, now);
+            self.dock_motion
+                .folder_drop
+                .retarget(folder_drop_target, now);
         }
         let folder_drop = self.dock_motion.folder_drop.sample(now);
         // UPSTREAM(gpui): this watchdog papers over two upstream gaps that we
@@ -1092,14 +1370,22 @@ impl ShellView {
             // would look exactly like the lost-pointer state. The drag path
             // drives the hover state itself below, so reconciliation must not
             // fight it while a drag is active.
-            if self.dock_motion.hovered
-                && !cx.has_active_drag()
-                && !window.is_window_hovered()
-            {
+            if self.dock_motion.hovered && !cx.has_active_drag() && !window.is_window_hovered() {
                 self.dock_motion.clear_hover();
                 self.dock_drag_seen = false;
                 let h = self.host.clone();
-                cx.defer(move |cx| h.update(cx, |h, cx| h.handle(Action::DockHover(false), cx)));
+                let output = self.output.clone();
+                cx.defer(move |cx| {
+                    h.update(cx, |h, cx| {
+                        h.handle(
+                            Action::DockHover {
+                                output: output.clone(),
+                                hovered: false,
+                            },
+                            cx,
+                        )
+                    })
+                });
                 cx.notify();
             }
             let wall = std::time::Instant::now();
@@ -1131,10 +1417,37 @@ impl ShellView {
             }
         }
         let reveal = if host.dock_revealed { 1. } else { 0. };
+        // A hovered preview takes the pointer, so the Dock's own hover state is
+        // gone by the time the popup is up. Pin the magnifier to the tile that
+        // belongs to the preview so its icon stays enlarged underneath it —
+        // but only on the output that owns the preview panel.
+        let hover_popup_here = hover_preview_on_output(host, &self.output);
+        let preview_target = if hover_popup_here && host.dock_hover_tile {
+            host.panel.as_ref().and_then(|panel| match panel {
+                Panel::Dock(id) => {
+                    let index = crate::app::dock_display_apps(apps, &metrics)
+                        .iter()
+                        .position(|app| &app.id == id)?;
+                    let slot = index + usize::from(host.prefs.show_launcher);
+                    metrics
+                        .samples(None, 0.)
+                        .get(slot)
+                        .map(|sample| sample.origin_main + sample.size / 2.)
+                }
+                _ => None,
+            })
+        } else {
+            None
+        };
+        let pointer_target = if hover_popup_here && !host.dock_hover_tile {
+            None
+        } else {
+            self.dock_motion.pointer_target.or(preview_target)
+        };
         // An external file drag delivers pointer moves without a normal hover
         // enter event. The pointer target is the authoritative signal that an
         // icon is being pointed at, whether by the mouse or by a dragged file.
-        let strength = if self.dock_motion.pointer_target.is_some()
+        let strength = if pointer_target.is_some()
             && host.prefs.magnification
             && host.dock_revealed
             && !host.prefs.reduce_motion
@@ -1144,19 +1457,29 @@ impl ShellView {
         } else {
             0.
         };
+        let prewarm = !host.prefs.reduce_motion
+            && DockViewMotion::needs_hover_prewarm(
+                cold_frame,
+                strength,
+                self.dock_motion.strength.target(),
+                self.dock_motion.last_strength,
+            );
         if host.prefs.reduce_motion {
             self.dock_motion.strength.snap(0.);
             self.dock_motion.visibility.snap(reveal);
         } else {
-            self.dock_motion.strength.retarget(strength, now);
+            if !prewarm {
+                self.dock_motion.strength.retarget(strength, now);
+            }
             self.dock_motion.visibility.retarget(reveal, now);
         }
-        if let Some(pointer) = self.dock_motion.pointer_target {
+        if let Some(pointer) = pointer_target {
             if self.dock_motion.pointer.target() != pointer {
                 self.dock_motion.pointer.retarget(pointer, now);
             }
         }
         let strength = self.dock_motion.strength.sample(now);
+        self.dock_motion.last_strength = strength.value;
         let visibility = self.dock_motion.visibility.sample(now);
         let pointer = self.dock_motion.pointer.sample(now);
         let slots = metrics.samples(Some(pointer.value), strength.value);
@@ -1185,7 +1508,9 @@ impl ShellView {
         let active = visibility.active
             || strength.active
             || folder_drop.active
-            || (strength.value > 0.001 && pointer.active);        let mut regions = rounded_region(tray_w, tray_h, metrics.radius);
+            || prewarm
+            || (strength.value > 0.001 && pointer.active);
+        let mut regions = rounded_region(tray_w, tray_h, metrics.radius);
         for region in &mut regions {
             region.origin.x += px(tray_x);
             region.origin.y += px(tray_y);
@@ -1208,7 +1533,7 @@ impl ShellView {
             dark,
             slide,
             launcher_offset: usize::from(host.prefs.show_launcher),
-            now,
+            now: raw_now,
             active,
             tray_regions: regions,
         }
@@ -1223,11 +1548,11 @@ impl ShellView {
         &mut self,
         host: &ViewState,
         frame: &DockFrame,
+        scale: f32,
         p: Palette,
         cx: &mut Context<Self>,
     ) -> (AnyElement, Vec<Bounds<Pixels>>, bool) {
         use crate::dock_motion::launch_bounce;
-        let apps = host.dock_apps();
         let metrics = frame.metrics.clone();
         let slots = frame.slots.clone();
         let folder_drop = frame.folder_drop;
@@ -1239,41 +1564,43 @@ impl ShellView {
         let left = frame.left;
         let dark = frame.dark;
         let slide = frame.slide;
-        let launcher_offset = frame.launcher_offset;        let now = frame.now;
+        let launcher_offset = frame.launcher_offset;
+        let now = frame.now;
+        let badge_alpha = self
+            .dock_motion
+            .overflow_badge
+            .sample(now)
+            .value
+            .clamp(0., 1.);
         let mut extra_active = false;
         let mut content = div().absolute().inset_0();
-        // The pinned applications that did not fit the row wait in the overflow
-        // tile. Running and recent apps are never folded, so the list skips the
-        // visible pinned prefix and stops before the non-pinned tail.
-        let hidden: Vec<String> = apps
-            .iter()
-            .filter(|app| app.pinned)
-            .skip(metrics.visible_pinned)
-            .take(metrics.hidden_apps)
-            .map(|app| app.id.clone())
-            .collect();
-        // The in-flight arrangement replaces the pinned group only.
-        let mut apps = apps;
-        if let Some(drag) = &self.dock_motion.drag {
+        // The applications that did not fit the row wait in the overflow tile.
+        // Open applications keep the row, so the drawer holds the closed ones.
+        let hidden: Vec<String> = crate::app::dock_hidden_apps(host.dock_apps_ref(), &metrics);
+        // The in-flight arrangement replaces the pinned group only. Borrow the
+        // snapshot row for the common path; only a drag allocates a copy.
+        let apps: std::borrow::Cow<'_, [DockApp]> = if let Some(drag) = &self.dock_motion.drag {
+            let base = host.dock_apps_ref();
             let mut pinned: Vec<DockApp> = Vec::new();
             for id in &drag.order {
-                if let Some(app) = apps.iter().find(|app| &app.id == id) {
+                if let Some(app) = base.iter().find(|app| &app.id == id) {
                     pinned.push(app.clone());
                 }
             }
-            for app in apps.iter().filter(|app| app.pinned) {
+            for app in base.iter().filter(|app| app.pinned) {
                 if !pinned.iter().any(|pinned| pinned.id == app.id) {
                     pinned.push(app.clone());
                 }
             }
-            let rest: Vec<DockApp> = apps.iter().filter(|app| !app.pinned).cloned().collect();
-            apps = pinned;
-            apps.extend(rest);
-        }
+            pinned.extend(base.iter().filter(|app| !app.pinned).cloned());
+            std::borrow::Cow::Owned(pinned)
+        } else {
+            std::borrow::Cow::Borrowed(host.dock_apps_ref())
+        };
         // The painted row is the visible pinned prefix, then running
         // applications, then recent applications. The folded pinned tail stays
         // in the overflow drawer instead of occupying any of those slots.
-        let visible = crate::app::dock_display_apps(&apps, &metrics);
+        let visible = crate::app::dock_display_apps(apps.as_ref(), &metrics);
         self.dock_motion.drag_targets.clear();
         for (index, app) in visible.iter().enumerate() {
             if let Some(slot) = slots.get(index + launcher_offset) {
@@ -1682,6 +2009,7 @@ impl ShellView {
                             .right(px(-badge_inset))
                             .w(px(badge))
                             .h(px(badge))
+                            .opacity(badge_alpha)
                             .flex()
                             .items_center()
                             .justify_center()
@@ -1719,15 +2047,21 @@ impl ShellView {
                 }
                 let h = self.host.clone();
                 let ids = hidden.clone();
-                let icon_size = slot.size.round() as u16;
+                let surface_output = self.output.clone();
+                // Resting size: the pointer is on the tile while the drawer opens,
+                // and its magnified slot would oversize every drawer tile.
+                let icon_size = metrics.icon_size.round() as u16;
                 tile = tile
                     .on_click(move |_, _, cx| {
                         h.update(cx, |h, cx| {
                             h.handle(
-                                Action::Panel(Panel::DockOverflow {
-                                    ids: ids.clone(),
-                                    icon_size,
-                                }),
+                                Action::on_output(
+                                    surface_output.clone(),
+                                    Action::Panel(Panel::DockOverflow {
+                                        ids: ids.clone(),
+                                        icon_size,
+                                    }),
+                                ),
                                 cx,
                             )
                         })
@@ -1771,6 +2105,7 @@ impl ShellView {
                     let path = folder.path.clone();
                     let context = folder.path.clone();
                     let context_host = self.host.clone();
+                    let context_output = self.output.clone();
                     tile = tile
                         .on_mouse_down(
                             MouseButton::Left,
@@ -1799,17 +2134,27 @@ impl ShellView {
                                 }
                                 let h = this.host.clone();
                                 let path = path.clone();
+                                let surface_output = this.output.clone();
                                 h.update(cx, |h, cx| {
-                                    h.handle(Action::OpenFolder(path), cx)
+                                    h.handle(
+                                        Action::on_output(
+                                            surface_output.clone(),
+                                            Action::OpenFolder(path),
+                                        ),
+                                        cx,
+                                    )
                                 });
                             }),
                         )
                         .on_mouse_down(MouseButton::Right, move |_, _, cx| {
                             context_host.update(cx, |host, cx| {
                                 host.handle(
-                                    Action::Panel(Panel::DockFolderMenu {
-                                        path: context.clone(),
-                                    }),
+                                    Action::on_output(
+                                        context_output.clone(),
+                                        Action::Panel(Panel::DockFolderMenu {
+                                            path: context.clone(),
+                                        }),
+                                    ),
                                     cx,
                                 )
                             })
@@ -1826,22 +2171,49 @@ impl ShellView {
                 let accepting = app.is_some_and(|app| {
                     self.dock_motion.drag_accept.as_deref() == Some(app.id.as_str())
                 });
-                let icon = if launcher {
-                    utility_icon("launchpad.png")
-                } else if let Some(app) = app {
-                    app.icon.clone()
-                } else {
-                    utility_icon(if host.system.trash_full {
-                        "trash-full.png"
-                    } else {
-                        "trash-empty.png"
-                    })
-                };
                 // A file the app can open lifts its icon slightly and tints the
                 // artwork so the drop target stands out without hiding it.
-                let icon_size = if accepting { slot.size * 1.12 } else { slot.size };
+                let icon_size = if accepting {
+                    slot.size * 1.12
+                } else {
+                    slot.size
+                };
                 let icon_inset = (slot.size - icon_size) / 2.;
-                let icon_element = self.icon(icon, icon_size, p);
+                let icon_element = if app.is_none() && !launcher {
+                    // The trash reads through the desktop icon theme, so it
+                    // matches the file manager's place icon; the bundled PNG
+                    // only answers for themes without one.
+                    crate::icons::trash(host.system.trash_full)
+                        .map(|image| {
+                            img(image)
+                                .size(px(icon_size))
+                                .object_fit(ObjectFit::Contain)
+                                .into_any_element()
+                        })
+                        .unwrap_or_else(|| {
+                            self.dock_icon(
+                                utility_icon(if host.system.trash_full {
+                                    "trash-full.png"
+                                } else {
+                                    "trash-empty.png"
+                                }),
+                                icon_size,
+                                scale,
+                                p,
+                            )
+                        })
+                } else {
+                    self.dock_icon(
+                        if launcher {
+                            utility_icon("launchpad.png")
+                        } else {
+                            app.and_then(|app| app.icon.clone())
+                        },
+                        icon_size,
+                        scale,
+                        p,
+                    )
+                };
                 tile = if accepting {
                     tile.child(
                         div()
@@ -1875,9 +2247,15 @@ impl ShellView {
                 }
                 if launcher {
                     let h = self.host.clone();
+                    let surface_output = self.output.clone();
                     tile = tile
                         .on_click(move |_, _, cx| {
-                            h.update(cx, |h, cx| h.handle(Action::Panel(Panel::Apps), cx))
+                            h.update(cx, |h, cx| {
+                                h.handle(
+                                    Action::on_output(surface_output.clone(), Action::Launcher),
+                                    cx,
+                                )
+                            })
                         })
                         .can_drop(|_, _, _| true)
                         .on_drop::<gpui::ExternalPaths>(|_, _, cx| cx.stop_propagation());
@@ -1897,6 +2275,10 @@ impl ShellView {
                                     event.position.x
                                 });
                                 this.dock_motion.press(pressed.clone(), pinned, pointer);
+                                // A click is a deliberate action, not a rest;
+                                // do not open the preview after the release.
+                                this.dock_motion
+                                    .hover_preview(None, this.dock_motion.epoch.elapsed());
                             }),
                         )
                         .on_mouse_up(
@@ -1921,18 +2303,42 @@ impl ShellView {
                         )
                         .on_mouse_down(MouseButton::Right, {
                             let h = self.host.clone();
+                            let surface_output = self.output.clone();
                             move |_, _, cx| {
                                 h.update(cx, |h, cx| {
-                                    h.handle(Action::Panel(Panel::Dock(context.clone())), cx)
+                                    h.handle(
+                                        Action::on_output(
+                                            surface_output.clone(),
+                                            Action::Panel(Panel::Dock(context.clone())),
+                                        ),
+                                        cx,
+                                    )
                                 })
                             }
                         })
                         .on_hover(cx.listener({
                             let name = app.name.clone();
+                            let preview_id = app.id.clone();
+                            let preview_available = !app.windows.is_empty();
                             move |this, hovered, _, cx| {
                                 let now = this.dock_motion.epoch.elapsed();
+                                // Apps with windows show their preview at the
+                                // same one-second mark; the name tooltip would
+                                // compete with it, so skip the tooltip entirely.
                                 this.dock_motion.hover_tooltip(
-                                    if *hovered { Some(name.as_str()) } else { None },
+                                    if *hovered && !preview_available {
+                                        Some(name.as_str())
+                                    } else {
+                                        None
+                                    },
+                                    now,
+                                );
+                                this.dock_motion.hover_preview(
+                                    if *hovered && preview_available && this.state.panel.is_none() {
+                                        Some(preview_id.as_str())
+                                    } else {
+                                        None
+                                    },
                                     now,
                                 );
                                 cx.notify();
@@ -1993,7 +2399,11 @@ impl ShellView {
                             h.update(cx, |h, cx| {
                                 h.handle(
                                     Action::Core(clarion_ipc::Action::Spawn {
-                                        command: vec!["gio".into(), "open".into(), "trash:///".into()],
+                                        command: vec![
+                                            "gio".into(),
+                                            "open".into(),
+                                            "trash:///".into(),
+                                        ],
                                     }),
                                     cx,
                                 )
@@ -2023,8 +2433,7 @@ impl ShellView {
             if separate {
                 // The separator sits in the middle of the gap it divides.
                 let position = slot.origin_main
-                    - (crate::dock_motion::row_gap(metrics.icon_size)
-                        + metrics.separator_extra)
+                    - (crate::dock_motion::row_gap(metrics.icon_size) + metrics.separator_extra)
                         / 2.;
                 content = content.child(
                     div()
@@ -2078,20 +2487,16 @@ impl ShellView {
         if let Some(drag) = self.dock_motion.drag.clone() {
             if let Some(app) = apps.iter().find(|app| app.id == drag.id).cloned() {
                 let icon = metrics.icon_size;
-                let leading = (drag.pointer - drag.grab)
-                    .clamp(metrics.end_gap, (metrics.length - metrics.end_gap - icon).max(0.));
+                let leading = (drag.pointer - drag.grab).clamp(
+                    metrics.end_gap,
+                    (metrics.length - metrics.end_gap - icon).max(0.),
+                );
                 let (x, y) = if !vertical {
-                    (
-                        leading,
-                        metrics.cross_padding + metrics.inset + slide,
-                    )
+                    (leading, metrics.cross_padding + metrics.inset + slide)
                 } else if left {
                     (metrics.inset - slide, leading)
                 } else {
-                    (
-                        metrics.cross_padding + metrics.inset + slide,
-                        leading,
-                    )
+                    (metrics.cross_padding + metrics.inset + slide, leading)
                 };
                 let mut tile = dock_slot(SharedString::from(format!("dock-drag-{}", app.id)), icon)
                     .left(px(x))
@@ -2102,11 +2507,8 @@ impl ShellView {
                         blur_radius: px(14.),
                         spread_radius: px(0.),
                     }]);
-                tile = tile.child(self.icon(app.icon.clone(), icon, p));
-                icon_regions.push(Bounds::new(
-                    point(px(x), px(y)),
-                    size(px(icon), px(icon)),
-                ));
+                tile = tile.child(self.dock_icon(app.icon.clone(), icon, scale, p));
+                icon_regions.push(Bounds::new(point(px(x), px(y)), size(px(icon), px(icon))));
                 content = content.child(tile);
             }
         }
@@ -2122,33 +2524,23 @@ impl ShellView {
                 let leading = (drag.pointer - drag.grab)
                     .clamp(group_start, (group_end - icon).max(group_start));
                 let (x, y) = if !vertical {
-                    (
-                        leading,
-                        metrics.cross_padding + metrics.inset + slide,
-                    )
+                    (leading, metrics.cross_padding + metrics.inset + slide)
                 } else if left {
                     (metrics.inset - slide, leading)
                 } else {
-                    (
-                        metrics.cross_padding + metrics.inset + slide,
-                        leading,
-                    )
+                    (metrics.cross_padding + metrics.inset + slide, leading)
                 };
-                let mut tile =
-                    dock_slot(SharedString::from("dock-folder-drag"), icon)
-                        .left(px(x))
-                        .top(px(y))
-                        .shadow(vec![BoxShadow {
-                            color: rgba(0x00000052).into(),
-                            offset: point(px(0.), px(6.)),
-                            blur_radius: px(14.),
-                            spread_radius: px(0.),
-                        }]);
+                let mut tile = dock_slot(SharedString::from("dock-folder-drag"), icon)
+                    .left(px(x))
+                    .top(px(y))
+                    .shadow(vec![BoxShadow {
+                        color: rgba(0x00000052).into(),
+                        offset: point(px(0.), px(6.)),
+                        blur_radius: px(14.),
+                        spread_radius: px(0.),
+                    }]);
                 tile = tile.child(folder_tile_icon(Some(folder), icon, false, p));
-                icon_regions.push(Bounds::new(
-                    point(px(x), px(y)),
-                    size(px(icon), px(icon)),
-                ));
+                icon_regions.push(Bounds::new(point(px(x), px(y)), size(px(icon), px(icon))));
                 content = content.child(tile);
             }
         }
@@ -2162,8 +2554,28 @@ impl ShellView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        // The fullscreen launcher owns its output. Keeping the Dock surface
+        // painted there would force the launcher to cut a rectangular hole
+        // through its scrim; hiding the surface instead leaves one clean
+        // backdrop. A Dock on another output is not covered by the launcher
+        // and stays live.
+        if host.panel == Some(Panel::Apps)
+            && host.panel_output.as_deref() == Some(self.output.as_str())
+        {
+            self.dock_motion.clear_hover();
+            #[cfg(test)]
+            {
+                self.dock_motion.input_regions.clear();
+                self.dock_motion.glass_regions.clear();
+                self.dock_motion.animation_active = false;
+            }
+            window.set_glass_region(Some(&[]));
+            window.set_input_region(Some(&[]));
+            return div().size_full().into_any_element();
+        }
         let mut frame = self.dock_frame(host, window, cx);
-        let (content, icon_regions, extra_active) = self.dock_slots(host, &frame, p, cx);
+        let (content, icon_regions, extra_active) =
+            self.dock_slots(host, &frame, window.scale_factor(), p, cx);
         frame.active |= extra_active;
         let mut regions = frame.tray_regions.clone();
         regions.extend(icon_regions);
@@ -2173,9 +2585,18 @@ impl ShellView {
         let tray_y = frame.tray_y;
         let tray_w = frame.tray_w;
         let tray_h = frame.tray_h;
+        if !vertical {
+            // The layer surface runs to the screen edge while the tray keeps
+            // its visual gap. Make that gap hoverable so moving the pointer to
+            // the bottom edge still starts the magnification.
+            regions.push(Bounds::new(
+                point(px(tray_x), px(tray_y + tray_h)),
+                size(px(tray_w), px(crate::app::panels::DOCK_EDGE_GAP)),
+            ));
+        }
         let metrics = &frame.metrics;
-        let folder_drop_lift = frame.folder_drop_lift;        // Clip the protocol masks to the negotiated surface. Quantizing keeps
-        // subpixel animation from issuing redundant Wayland region commits.
+        let folder_drop_lift = frame.folder_drop_lift; // Clip the protocol masks to the negotiated surface. Quantizing keeps
+                                                       // subpixel animation from issuing redundant Wayland region commits.
         let viewport = window.viewport_size();
         let quantize = |regions: Vec<Bounds<Pixels>>| -> Vec<Bounds<Pixels>> {
             regions
@@ -2185,8 +2606,9 @@ impl ShellView {
                     let y = f32::from(r.top()).floor().max(0.);
                     let right = f32::from(r.right()).ceil().min(f32::from(viewport.width));
                     let bottom = f32::from(r.bottom()).ceil().min(f32::from(viewport.height));
-                    (right > x && bottom > y)
-                        .then(|| Bounds::new(point(px(x), px(y)), size(px(right - x), px(bottom - y))))
+                    (right > x && bottom > y).then(|| {
+                        Bounds::new(point(px(x), px(y)), size(px(right - x), px(bottom - y)))
+                    })
                 })
                 .collect()
         };
@@ -2202,6 +2624,48 @@ impl ShellView {
         let now = frame.now;
         let mut active = frame.active;
         active |= self.dock_motion.tick_tooltip(now);
+        let dragging = cx.has_active_drag()
+            || self.dock_motion.drag.is_some()
+            || self.dock_motion.folder_drag.is_some();
+        let prefetch = if dragging {
+            None
+        } else {
+            self.dock_motion.tick_prefetch(now)
+        };
+        if let Some(id) = prefetch {
+            let h = self.host.clone();
+            let output = self.output.clone();
+            cx.defer(move |cx| {
+                h.update(cx, |h, cx| {
+                    h.handle(
+                        Action::on_output(output.clone(), Action::PrefetchDockThumbnails(id)),
+                        cx,
+                    )
+                })
+            });
+        }
+        let (preview, preview_pending) = if dragging {
+            self.dock_motion.hover_preview(None, now);
+            (None, false)
+        } else {
+            self.dock_motion.tick_preview(now)
+        };
+        active |= preview_pending;
+        if let Some(id) = preview {
+            let h = self.host.clone();
+            let output = self.output.clone();
+            cx.defer(move |cx| {
+                h.update(cx, |h, cx| {
+                    h.handle(
+                        Action::HoverDock {
+                            output: output.clone(),
+                            id,
+                        },
+                        cx,
+                    )
+                })
+            });
+        }
         #[cfg(test)]
         {
             self.dock_motion.input_regions = regions.clone();
@@ -2272,17 +2736,13 @@ impl ShellView {
                         linear_color_stop(p.frost_wash, 0.),
                         linear_color_stop(rgba(0xffffff00), 1.),
                     ))
-                    .child(
-                        div()
-                            .absolute()
-                            .inset_0()
-                            .rounded(px(metrics.radius))
-                            .bg(linear_gradient(
-                                180.,
-                                linear_color_stop(p.accent_wash, 0.),
-                                linear_color_stop(rgba(0xffffff00), 0.35),
-                            )),
-                    ),
+                    .child(div().absolute().inset_0().rounded(px(metrics.radius)).bg(
+                        linear_gradient(
+                            180.,
+                            linear_color_stop(p.accent_wash, 0.),
+                            linear_color_stop(rgba(0xffffff00), 0.35),
+                        ),
+                    )),
             );
         let tooltip = self.dock_motion.tooltip_name.clone().map(|name| {
             // Size the label to the application name so the container grows with
@@ -2370,14 +2830,9 @@ impl ShellView {
                 } else if this.dock_motion.drag.is_some() {
                     this.dock_motion.track_drag(target);
                     cx.notify();
-                } else if this
-                    .dock_motion
-                    .folder_press
-                    .as_ref()
-                    .is_some_and(|press| {
-                        (target - press.pointer).abs() >= crate::dock_motion::DRAG_THRESHOLD
-                    })
-                {
+                } else if this.dock_motion.folder_press.as_ref().is_some_and(|press| {
+                    (target - press.pointer).abs() >= crate::dock_motion::DRAG_THRESHOLD
+                }) {
                     let folders = this.state.dock_folders.clone();
                     if this.dock_motion.begin_folder_drag(target, &folders) {
                         this.dock_motion.track_folder_drag(target);
@@ -2423,11 +2878,7 @@ impl ShellView {
                     let mut changed = was_hovered != inside;
                     if inside {
                         let target = f32::from(if vertical { position.y } else { position.x });
-                        if this.dock_motion.pointer_target != Some(target) {
-                            if this.dock_motion.pointer_target.is_none() {
-                                this.dock_motion.pointer.snap(target);
-                            }
-                            this.dock_motion.pointer_target = Some(target);
+                        if this.dock_motion.point_at(target) {
                             changed = true;
                         }
                     } else if this.dock_motion.pointer_target.take().is_some() {
@@ -2542,35 +2993,47 @@ impl ShellView {
                         return;
                     };
                     let h = this.host.clone();
-                    cx.defer(move |cx| h.update(cx, |h, cx| h.handle(Action::DockOrder(order), cx)));
+                    cx.defer(move |cx| {
+                        h.update(cx, |h, cx| h.handle(Action::DockOrder(order), cx))
+                    });
                     cx.notify();
                 }),
             )
             .on_hover(cx.listener(move |this, hovered, window, cx| {
-                if *hovered {
-                    let pos = window.mouse_position();
-                    let target = f32::from(if vertical { pos.y } else { pos.x });
-                    if this.dock_motion.enter_hover(target) {
-                        this.dock_drag_seen = false;
-                    }
-                } else {
-                    // The magnification target is not only driven by this
-                    // listener: plain moves inside the surface re-establish it
-                    // without touching `hovered` (see the mouse-move handler),
-                    // and the drag-end cleanup may already have reset `hovered`
-                    // before this exit arrives. `clear_hover` must run on every
-                    // leave unconditionally, or a row that just absorbed a
-                    // dropped folder keeps the icon magnified while the pointer
-                    // is outside.
-                    this.dock_motion.clear_hover();
+                let pos = window.mouse_position();
+                let target = f32::from(if vertical { pos.y } else { pos.x });
+                // Tests drive hover strictly through simulated events, so the
+                // platform window hover is not meaningful there.
+                let window_hovered = cfg!(test) || window.is_window_hovered();
+                let entering = *hovered && window_hovered;
+                if this
+                    .dock_motion
+                    .pointer_hover(*hovered, window_hovered, target)
+                {
                     this.dock_drag_seen = false;
-                    // A pointer that leaves the surface abandons the reorder.
+                }
+                if !entering {
+                    // A pointer that leaves the surface — or a stale element
+                    // hover after the compositor cleared pointer focus —
+                    // abandons the reorder and the magnifier.
+                    this.dock_drag_seen = false;
                     this.dock_motion.abort_drag();
                     this.dock_motion.abort_folder_drag();
                 }
                 let h = this.host.clone();
                 let hovered = *hovered;
-                cx.defer(move |cx| h.update(cx, |h, cx| h.handle(Action::DockHover(hovered), cx)));
+                let output = this.output.clone();
+                cx.defer(move |cx| {
+                    h.update(cx, |h, cx| {
+                        h.handle(
+                            Action::DockHover {
+                                output: output.clone(),
+                                hovered,
+                            },
+                            cx,
+                        )
+                    })
+                });
                 cx.notify();
             }))
             .into_any_element()

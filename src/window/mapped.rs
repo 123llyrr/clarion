@@ -237,6 +237,11 @@ impl MappedId {
         MappedId(MAPPED_ID_COUNTER.next())
     }
 
+    /// Rebuild an id received over IPC.
+    pub fn from_raw(id: u64) -> Self {
+        Self(id)
+    }
+
     pub fn get(self) -> u64 {
         self.0
     }
@@ -604,6 +609,7 @@ impl Mapped {
         &self,
         renderer: &mut R,
         scale: Scale<f64>,
+        target: RenderTarget,
         push: &mut dyn FnMut(WindowCastRenderElements<R>),
     ) {
         let bbox = self.window.bbox_with_popups().to_physical_precise_up(scale);
@@ -651,7 +657,7 @@ impl Mapped {
         self.render(
             RenderCtx {
                 renderer,
-                target: RenderTarget::Screencast,
+                target,
                 xray: None,
             },
             location,
@@ -759,6 +765,10 @@ impl LayoutElement for Mapped {
         })
     }
 
+    fn focus_timestamp(&self) -> Option<std::time::Duration> {
+        self.get_focus_timestamp()
+    }
+
     fn id(&self) -> &Self::Id {
         &self.window
     }
@@ -848,7 +858,11 @@ impl LayoutElement for Mapped {
                 // IME popups aren't affected by rules for regular popups.
                 PopupKind::InputMethod(_) => clarion_config::ResolvedPopupsRules::default(),
             };
-            let alpha = alpha * popup_rules.opacity.unwrap_or(1.).clamp(0., 1.);
+            let alpha = crate::render_helpers::popup_alpha(
+                alpha,
+                matches!(popup, PopupKind::InputMethod(_)),
+                popup_rules.opacity,
+            );
 
             let surface = popup.wl_surface();
             let popup_geo = popup.geometry();

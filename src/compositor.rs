@@ -14,11 +14,12 @@ use _server_decoration::server::org_kde_kwin_server_decoration_manager::Mode as 
 use anyhow::{bail, ensure, Context};
 use calloop::futures::Scheduler;
 use clarion_config::output::MaxBpc;
+use clarion_config::window_rule::VrrRule;
 use clarion_config::{
-    Config, FloatOrInt, Key, Modifiers, OutputName, TrackLayout, WarpMouseToFocusMode,
-    WorkspaceReference, Xkb,
+    Bind as ConfigBind, Config, FloatOrInt, Key, Modifiers, OutputName, TrackLayout,
+    WarpMouseToFocusMode, WorkspaceReference, Xkb,
 };
-use smithay::backend::allocator::Fourcc;
+use smithay::backend::allocator::{Buffer as _, Fourcc};
 use smithay::backend::drm::DrmDeviceFd;
 use smithay::backend::input::Keycode;
 use smithay::backend::renderer::damage::OutputDamageTracker;
@@ -43,7 +44,7 @@ use smithay::desktop::{
     find_popup_root_surface, layer_map_for_output, LayerSurface, PopupGrab, PopupManager,
     PopupUngrabStrategy, Space, Window, WindowSurfaceType,
 };
-use smithay::input::keyboard::{Layout as KeyboardLayout, XkbConfig};
+use smithay::input::keyboard::{KeyboardSource, Layout as KeyboardLayout, XkbConfig};
 use smithay::input::pointer::{
     CursorIcon, CursorImageStatus, CursorImageSurfaceData, Focus,
     GrabStartData as PointerGrabStartData, MotionEvent,
@@ -67,8 +68,8 @@ use smithay::reexports::wayland_server::protocol::wl_shm;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{Client, Display, DisplayHandle, Resource};
 use smithay::utils::{
-    ClockSource, IsAlive as _, Logical, Monotonic, Physical, Point, Rectangle, Scale, Size, Time,
-    Transform, SERIAL_COUNTER,
+    Buffer as BufferCoords, ClockSource, IsAlive as _, Logical, Monotonic, Physical, Point,
+    Rectangle, Scale, Size, Time, Transform, SERIAL_COUNTER,
 };
 use smithay::wayland::background_effect::BackgroundEffectState;
 use smithay::wayland::commit_timing::{CommitTimerBarrierStateUserData, Timestamp};
@@ -83,6 +84,10 @@ use smithay::wayland::drm_syncobj::{supports_syncobj_eventfd, DrmSyncobjState};
 use smithay::wayland::fractional_scale::FractionalScaleManagerState;
 use smithay::wayland::idle_inhibit::IdleInhibitManagerState;
 use smithay::wayland::idle_notify::IdleNotifierState;
+use smithay::wayland::image_capture_source::{
+    ImageCaptureSource, ImageCaptureSourceState, OutputCaptureSourceState,
+};
+use smithay::wayland::image_copy_capture::{CaptureFailureReason, Frame, ImageCopyCaptureState};
 use smithay::wayland::input_method::InputMethodManagerState;
 use smithay::wayland::keyboard_shortcuts_inhibit::{
     KeyboardShortcutsInhibitState, KeyboardShortcutsInhibitor,
@@ -130,6 +135,7 @@ use crate::dbus::gnome_shell_introspect::{self, ClarionToIntrospect, IntrospectT
 use crate::dbus::gnome_shell_screenshot::{ClarionToScreenshot, ScreenshotToClarion};
 use crate::gestures::scroll_swipe_gesture::ScrollSwipeGesture;
 use crate::gestures::scroll_tracker::ScrollTracker;
+use crate::handlers::image_copy_capture::{ImageCopyCursorSession, ImageCopySession};
 use crate::handlers::{configure_lock_surface, XDG_ACTIVATION_TOKEN_TIMEOUT};
 use crate::input::pick_color_grab::PickColorGrab;
 use crate::input::{
@@ -175,7 +181,7 @@ use crate::utils::xwayland::satellite::Satellite;
 use crate::utils::{
     center, center_f64, expand_home, get_monotonic_time, ipc_transform_to_smithay, is_mapped,
     logical_output, make_screenshot_path, output_matches_name, output_size, panel_orientation,
-    send_scale_transform, write_png_rgba8, xwayland,
+    send_scale_transform, write_png_rgba8, xwayland, CastStreamId,
 };
 use crate::window::mapped::MappedId;
 use crate::window::{InitialConfigureState, Mapped, ResolvedWindowRules, Unmapped, WindowRef};
@@ -186,6 +192,9 @@ const CLEAR_COLOR_LOCKED: [f32; 4] = [0.3, 0.1, 0.1, 1.];
 // second, so with the worst timing the maximum interval between two frame callbacks for a surface
 // should be ~1.995 seconds.
 const FRAME_CALLBACK_THROTTLE: Option<Duration> = Some(Duration::from_millis(995));
+
+/// Flights grouped by output for the rail collect/restore handoff.
+type OutputFlights = HashMap<Output, Vec<(u64, Rectangle<f64, Logical>)>>;
 
 pub struct Clarion {
     pub config: Rc<RefCell<Config>>,
@@ -278,11 +287,18 @@ pub struct Clarion {
     // When false, we're idling with monitors powered off.
     pub monitors_active: bool,
 
+    /// Whether the panels are blanked through DPMS rather than a VT switch.
+    /// The CRTCs stay active; the next activating input clears this.
+    pub(crate) monitors_blanked: bool,
+
     /// Whether the laptop lid is closed.
     ///
     /// Libinput guarantees that the lid switch starts in open state, and if it was closed during
     /// startup, libinput will immediately send a closed event.
     pub is_lid_closed: bool,
+
+    /// Runtime touchpad toggle, combined with `config.input.touchpad.off`.
+    pub touchpad_disabled_by_toggle: bool,
 
     pub devices: HashSet<input::Device>,
     pub tablets: HashMap<input::Device, TabletData>,
@@ -298,6 +314,11 @@ pub struct Clarion {
     pub foreign_toplevel_state: ForeignToplevelManagerState,
     pub ext_workspace_state: ExtWorkspaceManagerState,
     pub screencopy_state: ScreencopyManagerState,
+    pub image_copy_capture_state: ImageCopyCaptureState,
+    pub image_capture_source_state: ImageCaptureSourceState,
+    pub output_capture_source_state: OutputCaptureSourceState,
+    pub image_copy_sessions: Vec<ImageCopySession>,
+    pub image_copy_cursor_sessions: Vec<ImageCopyCursorSession>,
     pub output_management_state: OutputManagementManagerState,
     pub color_management_state: crate::protocols::color_management::ColorManagementState,
     pub viewporter_state: ViewporterState,
@@ -350,9 +371,28 @@ pub struct Clarion {
     pub suppressed_keys: HashSet<Keycode>,
     /// Button codes of the mouse buttons to suppress.
     pub suppressed_buttons: HashSet<u32>,
+    /// Keyboard binds whose release action should run when the key is released.
+    pub pending_release_binds: HashMap<Keycode, ConfigBind>,
+    /// Mouse binds whose release action should run when the button is released.
+    pub pending_mouse_release_binds: HashMap<u32, ConfigBind>,
+    /// Tablet stylus binds whose release action should run when the button is released.
+    pub pending_tablet_release_binds: HashMap<u32, ConfigBind>,
     pub bind_cooldown_timers: HashMap<Key, RegistrationToken>,
     pub bind_repeat_timer: Option<crate::input::BindRepeat>,
     pub keyboard_focus: KeyboardFocus,
+    /// Keyboard sources of virtual keyboards owned by an input method.
+    ///
+    /// IMEs forward the keys they do not consume through their own virtual
+    /// keyboard. Those events must bypass the IME grab (otherwise they loop
+    /// back into it), and their synthetic releases must stay out of the seat's
+    /// XKB state, or they would release physically held modifiers behind the
+    /// user's back.
+    ///
+    /// Sources are tracked instead of clients because the virtual keyboard is
+    /// already dead when Smithay releases its still-pressed keys: at that point
+    /// `VirtualKeyboardDevice::client` returns `None`, while the source is
+    /// still unique to the device.
+    pub(crate) ime_virtual_keyboards: HashSet<KeyboardSource>,
     pub layer_shell_on_demand_focus: Option<LayerSurface>,
     pub idle_inhibiting_surfaces: HashSet<WlSurface>,
     pub is_fdo_idle_inhibited: Arc<AtomicBool>,
@@ -365,6 +405,12 @@ pub struct Clarion {
     pub cursor_texture_cache: CursorTextureCache,
     pub cursor_shape_manager_state: CursorShapeManagerState,
     pub dnd_icon: Option<DndIcon>,
+    #[cfg(feature = "dbus")]
+    pub global_shortcuts_portal_binds: crate::dbus::gnome_shell::GlobalShortcutsPortalBinds,
+    #[cfg(feature = "dbus")]
+    pub gnome_shell: Option<crate::dbus::gnome_shell::Shell>,
+    /// Outputs that the pointer, along with its DnD icon, overlaps.
+    pub outputs_overlapping_pointer: Vec<Output>,
     /// Contents under pointer.
     ///
     /// Periodically updated: on motion and other events and in the loop callback. If you require
@@ -423,6 +469,13 @@ pub struct Clarion {
     pub exit_confirm_dialog: ExitConfirmDialog,
 
     pub window_mru_ui: WindowMruUi,
+    pub stage_manager_ui: crate::ui::stage_manager::StageManagerUi,
+    /// Wakes the compositor when the rail's hide delay expires.
+    pub stage_manager_hide_timer: Option<RegistrationToken>,
+    pub stage_manager_hide_deadline: Option<Duration>,
+    /// Output whose stage swap is still animating; its windows are unhidden
+    /// when the animation finishes.
+    pub stage_swap_output: Option<Output>,
     pub pending_mru_commit: Option<PendingMruCommit>,
 
     pub pick_window: Option<async_channel::Sender<Option<MappedId>>>,
@@ -929,13 +982,14 @@ impl State {
         self.refresh_pointer_contents();
         foreign_toplevel::refresh(self);
         ext_workspace::refresh(self);
+        self.clarion.refresh_image_copy_capture(&mut self.backend);
+        self.clarion.refresh_image_copy_cursor_sessions();
 
         #[cfg(feature = "xdp-gnome-screencast")]
         self.clarion.refresh_mapped_cast_outputs();
         // Should happen before refresh_window_rules(), but after anything that can start or stop
         // screencasts.
-        #[cfg(feature = "xdp-gnome-screencast")]
-        self.clarion.refresh_mapped_cast_window_rules();
+        self.clarion.refresh_image_copy_cast_window_rules();
         self.ipc_refresh_casts();
 
         self.clarion.refresh_window_rules();
@@ -943,6 +997,7 @@ impl State {
         crate::protocols::color_management::ColorManagementState::refresh(self);
         self.ipc_refresh_layout();
         self.ipc_refresh_keyboard_layout_index();
+        self.ipc_refresh_touchpad();
 
         // Needs to be called after updating the keyboard focus.
         #[cfg(feature = "dbus")]
@@ -983,7 +1038,7 @@ impl State {
             &MotionEvent {
                 location,
                 serial: SERIAL_COUNTER.next_serial(),
-                time: get_monotonic_time().as_millis() as u32,
+                time: crate::utils::input_time(),
             },
         );
         pointer.frame(self);
@@ -1220,7 +1275,7 @@ impl State {
             &MotionEvent {
                 location,
                 serial: SERIAL_COUNTER.next_serial(),
-                time: get_monotonic_time().as_millis() as u32,
+                time: crate::utils::input_time(),
             },
         );
 
@@ -1479,7 +1534,7 @@ impl State {
                     self.clarion.seat.get_pointer().unwrap().unset_grab(
                         self,
                         SERIAL_COUNTER.next_serial(),
-                        get_monotonic_time().as_millis() as u32,
+                        crate::utils::input_time(),
                     );
                     self.clarion.popup_grab = None;
                 }
@@ -1610,6 +1665,9 @@ impl State {
         if mods_state.num_lock != num_lock {
             mods_state.num_lock = num_lock;
             keyboard.set_modifier_state(mods_state);
+            // set_modifier_state() does not update the LEDs on physical keyboards.
+            let led_state = keyboard.led_state();
+            self.update_keyboard_leds(led_state);
         }
         Ok(())
     }
@@ -1744,6 +1802,9 @@ impl State {
         if mods_state.num_lock != num_lock {
             mods_state.num_lock = num_lock;
             keyboard.set_modifier_state(mods_state);
+            // set_modifier_state() does not update the LEDs on physical keyboards.
+            let led_state = keyboard.led_state();
+            self.update_keyboard_leds(led_state);
         }
     }
 
@@ -1794,6 +1855,9 @@ impl State {
         self.clarion
             .clock
             .set_complete_instantly(config.animations.off);
+        self.clarion
+            .stage_manager_ui
+            .update_config(config.animations.off);
 
         *CHILD_ENV.write().unwrap() = mem::take(&mut config.environment);
 
@@ -1815,6 +1879,11 @@ impl State {
                 .cursor_manager
                 .reload(&config.cursor.xcursor_theme, config.cursor.xcursor_size);
             self.clarion.cursor_texture_cache.clear();
+        }
+
+        if config.debug.nested_show_host_cursor != old_config.debug.nested_show_host_cursor {
+            self.backend
+                .set_host_cursor_visible(config.debug.nested_show_host_cursor);
         }
 
         // We need &mut self to reload the xkb config, so just store it here.
@@ -1867,16 +1936,21 @@ impl State {
 
         let binds_changed = config.binds != old_config.binds;
         let new_mod_key = self.backend.mod_key(&config);
+        let mut hotkey_overlay_changed =
+            config.hotkey_overlay.hide_not_bound != old_config.hotkey_overlay.hide_not_bound;
         if new_mod_key != self.backend.mod_key(&old_config) || binds_changed {
-            self.clarion
-                .hotkey_overlay
-                .on_hotkey_config_updated(new_mod_key);
+            hotkey_overlay_changed = true;
             self.clarion.mods_with_mouse_binds = mods_with_mouse_binds(new_mod_key, &config.binds);
             self.clarion.mods_with_wheel_binds = mods_with_wheel_binds(new_mod_key, &config.binds);
             self.clarion.mods_with_tablet_stylus_binds =
                 mods_with_tablet_stylus_binds(new_mod_key, &config.binds);
             self.clarion.mods_with_finger_scroll_binds =
                 mods_with_finger_scroll_binds(new_mod_key, &config.binds);
+        }
+        if hotkey_overlay_changed {
+            self.clarion
+                .hotkey_overlay
+                .on_hotkey_config_updated(new_mod_key);
         }
 
         if config.window_rules != old_config.window_rules {
@@ -1979,7 +2053,11 @@ impl State {
         if libinput_config_changed {
             let config = self.clarion.config.borrow();
             for mut device in self.clarion.devices.iter().cloned() {
-                apply_libinput_settings(&config.input, &mut device);
+                apply_libinput_settings(
+                    &config.input,
+                    &mut device,
+                    self.clarion.touchpad_disabled_by_toggle,
+                );
             }
         }
 
@@ -2382,7 +2460,7 @@ impl State {
         }
 
         // Now that we captured the screenshots, clear grabs like drag-and-drop, etc.
-        let time = get_monotonic_time().as_millis() as u32;
+        let time = crate::utils::input_time();
         self.clarion.seat.get_pointer().unwrap().unset_grab(
             self,
             SERIAL_COUNTER.next_serial(),
@@ -2392,11 +2470,15 @@ impl State {
             touch.unset_grab(self);
         }
 
-        // Can't unset_grab() from with_tools(), will deadlock on tablet seat mutex...
-        let mut tools = Vec::new();
-        self.clarion.seat.tablet_seat().with_tools(|map| {
-            tools = Vec::from_iter(map.values().cloned());
-        });
+        // Collect the tools first: unset_grab() must not run while the tablet
+        // seat is borrowed.
+        let tools: Vec<_> = self
+            .clarion
+            .seat
+            .tablet_seat()
+            .get_tools()
+            .into_values()
+            .collect();
         for tool in tools {
             tool.unset_grab(self, SERIAL_COUNTER.next_serial(), time);
         }
@@ -2542,6 +2624,63 @@ impl State {
         self.clarion.queue_redraw_all();
     }
 
+    /// Render small BGRA previews for the Shell's Dock. This is the dedicated
+    /// thumbnail path: the window is scaled on the GPU and only the final
+    /// small image is read back, so the standard window-capture protocol keeps
+    /// its native-resolution semantics.
+    pub(crate) fn render_window_thumbnails(
+        &mut self,
+        ids: &[u64],
+        max: u32,
+    ) -> Vec<Option<clarion_ipc::WindowThumbnail>> {
+        use base64::Engine as _;
+        // The Dock shows at most eight cards. Bounding the batch keeps the
+        // base64 reply comfortably below the IPC line limit.
+        let ids = &ids[..ids.len().min(8)];
+        let max = max.clamp(16, 512);
+        let mut thumbnails = Vec::with_capacity(ids.len());
+        for id in ids {
+            let Some((mapped, Some(output))) = self
+                .clarion
+                .find_mapped_output_by_id(crate::window::mapped::MappedId::from_raw(*id))
+            else {
+                thumbnails.push(None);
+                continue;
+            };
+            let output = output.clone();
+            let scale = output.current_scale().fractional_scale();
+            let result = self
+                .backend
+                .with_renderer_for_output(Some(&output), |renderer| match renderer {
+                    crate::render_helpers::renderer::AnyRenderer::Gles(gles) => {
+                        crate::render_helpers::thumbnail::render_window_thumbnail(
+                            gles, mapped, scale, max,
+                        )
+                    }
+                    crate::render_helpers::renderer::AnyRenderer::Native(native) => {
+                        crate::render_helpers::thumbnail::render_window_thumbnail(
+                            native, mapped, scale, max,
+                        )
+                    }
+                });
+            let pixels = match result {
+                Some(Ok(pixels)) => pixels,
+                Some(Err(error)) => {
+                    warn!("error rendering thumbnail for window {id}: {error:#}");
+                    None
+                }
+                None => None,
+            };
+            thumbnails.push(pixels.map(|pixels| clarion_ipc::WindowThumbnail {
+                id: *id,
+                width: pixels.width,
+                height: pixels.height,
+                bgra: base64::engine::general_purpose::STANDARD.encode(pixels.bgra),
+            }));
+        }
+        thumbnails
+    }
+
     pub fn store_unmap_snapshot(&mut self, window: &Window, output: Option<&Output>) {
         if self.clarion.shutting_down {
             return;
@@ -2622,6 +2761,31 @@ impl State {
     pub fn set_dynamic_cast_target(&mut self, _target: CastTarget) {}
 
     #[cfg(feature = "dbus")]
+    #[cfg(feature = "dbus")]
+    pub fn on_gnome_shell_msg(&mut self, msg: crate::dbus::gnome_shell::ShellToClarion) {
+        use crate::dbus::gnome_shell::ShellToClarion;
+
+        match msg {
+            ShellToClarion::GrabAccelerators {
+                accelerators,
+                results,
+            } => {
+                let actions = self
+                    .clarion
+                    .global_shortcuts_portal_binds
+                    .grab_accelerators(&accelerators);
+                let _ = results.send(actions);
+            }
+            ShellToClarion::UngrabAccelerators { actions, result } => {
+                let changed = self
+                    .clarion
+                    .global_shortcuts_portal_binds
+                    .ungrab_accelerators(&actions);
+                let _ = result.send(changed);
+            }
+        }
+    }
+
     pub fn on_screen_shot_msg(&mut self, msg: ScreenshotToClarion) {
         match msg {
             ScreenshotToClarion::TakeScreenshot {
@@ -2759,10 +2923,16 @@ impl State {
 
     #[cfg(feature = "dbus")]
     pub fn on_login1_msg(&mut self, msg: Login1ToClarion) {
-        let Login1ToClarion::LidClosedChanged(is_closed) = msg;
-
-        trace!("login1 lid {}", if is_closed { "closed" } else { "opened" });
-        self.set_lid_closed(is_closed);
+        match msg {
+            Login1ToClarion::LidClosedChanged(is_closed) => {
+                trace!("login1 lid {}", if is_closed { "closed" } else { "opened" });
+                self.set_lid_closed(is_closed);
+            }
+            Login1ToClarion::LockRequested => {
+                trace!("login1 requested a session lock");
+                self.clarion.request_lock();
+            }
+        }
     }
 
     #[cfg(feature = "dbus")]
@@ -2862,9 +3032,16 @@ impl Clarion {
         }
 
         let compositor_state = CompositorState::new_v6::<State>(&display_handle);
+        // Minimize is implemented by XdgShellHandler::minimize_request. GTK
+        // hides or disables its titlebar button unless the min capability is
+        // advertised. WindowMenu stays out until show_window_menu is handled.
         let xdg_shell_state = XdgShellState::new_with_capabilities::<State>(
             &display_handle,
-            [WmCapabilities::Fullscreen, WmCapabilities::Maximize],
+            [
+                WmCapabilities::Minimize,
+                WmCapabilities::Fullscreen,
+                WmCapabilities::Maximize,
+            ],
         );
         let xdg_decoration_state =
             XdgDecorationState::new_with_filter::<State, _>(&display_handle, |client| {
@@ -2951,6 +3128,15 @@ impl Clarion {
         output_management_state.on_config_changed(config_.outputs.clone());
         let screencopy_state =
             ScreencopyManagerState::new::<State, _>(&display_handle, client_is_unrestricted);
+        let image_copy_capture_state = ImageCopyCaptureState::new_with_filter::<State, _>(
+            &display_handle,
+            client_is_unrestricted,
+        );
+        let image_capture_source_state = ImageCaptureSourceState::new();
+        let output_capture_source_state = OutputCaptureSourceState::new_with_filter::<State, _>(
+            &display_handle,
+            client_is_unrestricted,
+        );
         let viewporter_state = ViewporterState::new::<State>(&display_handle);
         let background_effect_state = BackgroundEffectState::new::<State>(&display_handle);
         let gtk_shell_state = crate::handlers::gtk_shell::GtkShellState::new(&display_handle);
@@ -3041,6 +3227,9 @@ impl Clarion {
 
         let screenshot_ui = ScreenshotUi::new(animation_clock.clone(), config.clone());
         let window_mru_ui = WindowMruUi::new(config.clone());
+        let mut stage_manager_ui =
+            crate::ui::stage_manager::StageManagerUi::new(animation_clock.clone());
+        stage_manager_ui.update_config(config_.animations.off);
         let config_error_notification =
             ConfigErrorNotification::new(animation_clock.clone(), config.clone());
 
@@ -3169,7 +3358,9 @@ impl Clarion {
             blocker_cleared_tx,
             blocker_cleared_rx,
             monitors_active: true,
+            monitors_blanked: false,
             is_lid_closed: false,
+            touchpad_disabled_by_toggle: false,
 
             devices: HashSet::new(),
             tablets: HashMap::new(),
@@ -3186,6 +3377,11 @@ impl Clarion {
             output_management_state,
             color_management_state: Default::default(),
             screencopy_state,
+            image_copy_capture_state,
+            image_capture_source_state,
+            output_capture_source_state,
+            image_copy_sessions: Vec::new(),
+            image_copy_cursor_sessions: Vec::new(),
             viewporter_state,
             background_effect_state,
             gtk_shell_state,
@@ -3220,6 +3416,9 @@ impl Clarion {
             popup_grab: None,
             suppressed_keys: HashSet::new(),
             suppressed_buttons: HashSet::new(),
+            pending_release_binds: HashMap::new(),
+            pending_mouse_release_binds: HashMap::new(),
+            pending_tablet_release_binds: HashMap::new(),
             bind_cooldown_timers: HashMap::new(),
             bind_repeat_timer: Option::default(),
             presentation_state,
@@ -3232,6 +3431,7 @@ impl Clarion {
 
             seat,
             keyboard_focus: KeyboardFocus::Layout { surface: None },
+            ime_virtual_keyboards: HashSet::new(),
             layer_shell_on_demand_focus: None,
             idle_inhibiting_surfaces: HashSet::new(),
             is_fdo_idle_inhibited: Arc::new(AtomicBool::new(false)),
@@ -3241,6 +3441,12 @@ impl Clarion {
             cursor_texture_cache: Default::default(),
             cursor_shape_manager_state,
             dnd_icon: None,
+            #[cfg(feature = "dbus")]
+            global_shortcuts_portal_binds:
+                crate::dbus::gnome_shell::GlobalShortcutsPortalBinds::new(),
+            #[cfg(feature = "dbus")]
+            gnome_shell: None,
+            outputs_overlapping_pointer: Vec::new(),
             pointer_contents: PointContents::default(),
             pointer_visibility: PointerVisibility::Visible,
             pointer_inactivity_timer: None,
@@ -3275,6 +3481,10 @@ impl Clarion {
             exit_confirm_dialog,
 
             window_mru_ui,
+            stage_manager_ui,
+            stage_manager_hide_timer: None,
+            stage_manager_hide_deadline: None,
+            stage_swap_output: None,
             pending_mru_commit: None,
 
             pick_window: None,
@@ -3656,6 +3866,7 @@ impl Clarion {
             // The owner has gone away; clear its backdrop on every remaining output as well.
             self.queue_redraw_all();
         }
+        self.stage_manager_ui.remove_output(output);
     }
 
     pub fn output_resized(&mut self, output: &Output) {
@@ -3750,6 +3961,31 @@ impl Clarion {
         self.queue_redraw_all();
     }
 
+    /// Blank the panels through DPMS instead of clearing the CRTCs. The CRTC
+    /// stays active, so waking does not need a full KMS re-enable on the first
+    /// frame; the next input can repaint immediately.
+    pub(crate) fn request_monitor_blank(&mut self, blanked: bool) {
+        self.monitors_blanked = blanked;
+        self.pending_dpms_blank = Some(blanked);
+        if !blanked {
+            self.queue_redraw_all();
+        }
+    }
+
+    /// Wake the panels after a DPMS blank. Called from an activating input
+    /// event so the release of the key that triggered the blank cannot undo
+    /// it immediately.
+    pub(crate) fn wake_monitors(&mut self) {
+        if !self.monitors_blanked {
+            return;
+        }
+        self.monitors_blanked = false;
+        self.pending_dpms_blank = Some(false);
+        for output in self.global_space.outputs().cloned().collect::<Vec<_>>() {
+            self.queue_redraw(&output);
+        }
+    }
+
     pub fn output_under(&self, pos: Point<f64, Logical>) -> Option<(&Output, Point<f64, Logical>)> {
         let output = self.global_space.output_under(pos).next()?;
         let pos_within_output = pos
@@ -3809,6 +4045,46 @@ impl Clarion {
         }
 
         None
+    }
+
+    /// The action assigned to a corner. Missing action overrides keep the
+    /// historical behaviour; an explicit `none` disables just that action
+    /// while still letting the corner be enabled in the config.
+    pub(crate) fn hot_corner_action(
+        &self,
+        output: &Output,
+        kind: crate::input::hot_corner::HotCornerKind,
+    ) -> clarion_config::gestures::HotCornerAction {
+        use clarion_config::gestures::HotCornerAction;
+        let config = self.config.borrow();
+        let hot_corners = output
+            .user_data()
+            .get::<OutputName>()
+            .and_then(|name| config.outputs.find(name))
+            .and_then(|c| c.hot_corners)
+            .unwrap_or(config.gestures.hot_corners);
+        let action = match kind {
+            crate::input::hot_corner::HotCornerKind::TopLeft => hot_corners.top_left_action,
+            crate::input::hot_corner::HotCornerKind::TopRight => hot_corners.top_right_action,
+            crate::input::hot_corner::HotCornerKind::BottomLeft => {
+                hot_corners.bottom_left_action
+            }
+            crate::input::hot_corner::HotCornerKind::BottomRight => {
+                hot_corners.bottom_right_action
+            }
+        };
+        action.unwrap_or(match kind {
+            crate::input::hot_corner::HotCornerKind::TopLeft
+            | crate::input::hot_corner::HotCornerKind::BottomRight => {
+                HotCornerAction::Overview
+            }
+            crate::input::hot_corner::HotCornerKind::TopRight => {
+                HotCornerAction::Expo
+            }
+            crate::input::hot_corner::HotCornerKind::BottomLeft => {
+                HotCornerAction::None
+            }
+        })
     }
 
     /// Retain the entered corner until the pointer leaves its four-pixel halo.
@@ -4067,7 +4343,23 @@ impl Clarion {
         }
 
         let layers = layer_map_for_output(output);
+        // The Stage Manager rail floats above the desktop wallpaper/icons
+        // layers, so it must also win their input while it is out.
+        let rail_covers = self.stage_manager_ui.covers(output, pos_within_output);
+        // Arrangement policy, not ad-hoc flags: a collected window is not on
+        // screen, so the desktop visible in its old rectangle stays
+        // interactive. Only the rail and arrangements that own all input may
+        // hide the desktop from the pointer.
+        let policy = self.layout.window_policy(output);
+        let desktop_blocked = !policy.desktop_accepts_input()
+            || rail_covers
+            || self
+                .layout
+                .hidden_window_blocks_input(output, pos_within_output);
         let layer_surface_under = |layer, popup| {
+            if desktop_blocked && matches!(layer, Layer::Background | Layer::Bottom) {
+                return None;
+            }
             layers
                 .layers_on(layer)
                 .rev()
@@ -4140,6 +4432,11 @@ impl Clarion {
                 .map(mapped_hit_data)
         };
         let window_under = || {
+            // The Stage Manager rail floats above the windows; what is behind
+            // it must not receive pointer focus.
+            if rail_covers {
+                return None;
+            }
             self.layout
                 .window_under(output, pos_within_output)
                 .map(mapped_hit_data)
@@ -4354,6 +4651,14 @@ impl Clarion {
             .windows()
             .find(|(_, m)| m.id() == id)
             .map(|(_, m)| m.window.clone())
+    }
+
+    /// Finds a managed window and its output by id, including minimized windows.
+    pub fn find_mapped_output_by_id(&self, id: MappedId) -> Option<(&Mapped, Option<&Output>)> {
+        self.layout
+            .windows()
+            .find(|(_, mapped)| mapped.id() == id)
+            .map(|(mon, mapped)| (mapped, mon.map(|mon| mon.output())))
     }
 
     pub fn output_for_tablet(&self) -> Option<&Output> {
@@ -4669,6 +4974,7 @@ impl Clarion {
     }
 
     pub fn refresh_pointer_outputs(&mut self) {
+        self.outputs_overlapping_pointer.clear();
         if !self.pointer_visibility.is_visible() {
             return;
         }
@@ -4690,16 +4996,8 @@ impl Clarion {
                         .lock()
                         .unwrap()
                         .hotspot
-                });
-
-                let surface_pos = pointer_pos.to_i32_round() - hotspot;
-                let bbox = bbox_from_surface_tree(surface, surface_pos);
-
-                let dnd = self
-                    .dnd_icon
-                    .as_ref()
-                    .map(|icon| &icon.surface)
-                    .map(|surface| (surface, bbox_from_surface_tree(surface, surface_pos)));
+                })
+                .to_f64();
 
                 // FIXME we basically need to pick the largest scale factor across the overlapping
                 // outputs, this is how it's usually done in clients as well.
@@ -4708,34 +5006,55 @@ impl Clarion {
                 let mut dnd_scale = 1.;
                 let mut dnd_transform = Transform::Normal;
                 for output in self.global_space.outputs() {
-                    let geo = self.global_space.output_geometry(output).unwrap();
+                    let output_scale = output.current_scale().fractional_scale();
+                    let geo = self.global_space.output_geometry(output).unwrap().to_f64();
+                    let mut overlaps = false;
 
-                    // Compute pointer surface overlap.
+                    // Compute pointer surface overlap. Rounding matches render_pointer().
+                    let surface_pos = (pointer_pos - geo.loc - hotspot)
+                        .to_physical_precise_round(output_scale)
+                        .to_logical(output_scale)
+                        + geo.loc;
+                    let mut bbox = bbox_from_surface_tree(surface, (0, 0)).to_f64();
+                    bbox.loc += surface_pos;
+
                     if let Some(mut overlap) = geo.intersection(bbox) {
+                        overlaps = true;
                         overlap.loc -= surface_pos;
-                        cursor_scale =
-                            f64::max(cursor_scale, output.current_scale().fractional_scale());
+                        cursor_scale = f64::max(cursor_scale, output_scale);
                         // FIXME: using the largest overlapping or "primary" output transform would
                         // make more sense here.
                         cursor_transform = output.current_transform();
-                        output_update(output, Some(overlap), surface);
+                        output_update(output, Some(overlap.to_i32_up()), surface);
                     } else {
                         output_update(output, None, surface);
                     }
 
-                    // Compute DnD icon surface overlap.
-                    if let Some((surface, bbox)) = dnd {
+                    // Compute DnD icon surface overlap. Rounding matches render_pointer().
+                    if let Some(dnd_icon) = &self.dnd_icon {
+                        let surface = &dnd_icon.surface;
+                        let surface_pos = (pointer_pos - geo.loc + dnd_icon.offset.to_f64())
+                            .to_physical_precise_round(output_scale)
+                            .to_logical(output_scale)
+                            + geo.loc;
+                        let mut bbox = bbox_from_surface_tree(surface, (0, 0)).to_f64();
+                        bbox.loc += surface_pos;
+
                         if let Some(mut overlap) = geo.intersection(bbox) {
+                            overlaps = true;
                             overlap.loc -= surface_pos;
-                            dnd_scale =
-                                f64::max(dnd_scale, output.current_scale().fractional_scale());
+                            dnd_scale = f64::max(dnd_scale, output_scale);
                             // FIXME: using the largest overlapping or "primary" output transform
                             // would make more sense here.
                             dnd_transform = output.current_transform();
-                            output_update(output, Some(overlap), surface);
+                            output_update(output, Some(overlap.to_i32_up()), surface);
                         } else {
                             output_update(output, None, surface);
                         }
+                    }
+
+                    if overlaps {
+                        self.outputs_overlapping_pointer.push(output.clone());
                     }
                 }
 
@@ -4747,7 +5066,8 @@ impl Clarion {
                         cursor_transform,
                     )
                 });
-                if let Some((surface, _)) = dnd {
+                if let Some(dnd_icon) = &self.dnd_icon {
+                    let surface = &dnd_icon.surface;
                     with_states(surface, |data| {
                         send_scale_transform(
                             surface,
@@ -4759,11 +5079,6 @@ impl Clarion {
                 }
             }
             cursor_image => {
-                // There's no cursor surface, but there might be a DnD icon.
-                let Some(surface) = self.dnd_icon.as_ref().map(|icon| &icon.surface) else {
-                    return;
-                };
-
                 let icon = if let CursorImageStatus::Named(icon) = cursor_image {
                     *icon
                 } else {
@@ -4773,43 +5088,78 @@ impl Clarion {
                 let mut dnd_scale = 1.;
                 let mut dnd_transform = Transform::Normal;
                 for output in self.global_space.outputs() {
-                    let geo = self.global_space.output_geometry(output).unwrap();
+                    let output_scale = output.current_scale().fractional_scale();
+                    let geo = self.global_space.output_geometry(output).unwrap().to_f64();
+                    let mut overlaps = false;
 
-                    // The default cursor is rendered at the right scale for each output, which
-                    // means that it may have a different hotspot for each output.
-                    let output_scale = output.current_scale().integer_scale();
-                    let cursor = self
-                        .cursor_manager
-                        .get_cursor_with_name(icon, output_scale)
-                        .unwrap_or_else(|| self.cursor_manager.get_default_cursor(output_scale));
+                    // There's no cursor surface, but there might be a DnD icon.
+                    if let Some(dnd_icon) = &self.dnd_icon {
+                        let surface = &dnd_icon.surface;
+                        // Rounding matches render_pointer().
+                        let surface_pos = (pointer_pos - geo.loc + dnd_icon.offset.to_f64())
+                            .to_physical_precise_round(output_scale)
+                            .to_logical(output_scale)
+                            + geo.loc;
+                        let mut bbox = bbox_from_surface_tree(surface, (0, 0)).to_f64();
+                        bbox.loc += surface_pos;
 
-                    // For simplicity, we always use frame 0 for this computation. Let's hope the
-                    // hotspot doesn't change between frames.
-                    let hotspot = XCursor::hotspot(&cursor.frames()[0]).to_logical(output_scale);
+                        if let Some(mut overlap) = geo.intersection(bbox) {
+                            overlaps = true;
+                            overlap.loc -= surface_pos;
+                            dnd_scale = f64::max(dnd_scale, output_scale);
+                            // FIXME: using the largest overlapping or "primary" output transform
+                            // would make more sense here.
+                            dnd_transform = output.current_transform();
+                            output_update(output, Some(overlap.to_i32_up()), surface);
+                        } else {
+                            output_update(output, None, surface);
+                        }
+                    }
 
-                    let surface_pos = pointer_pos.to_i32_round() - hotspot;
-                    let bbox = bbox_from_surface_tree(surface, surface_pos);
+                    // Check the cursor image itself.
+                    if !overlaps {
+                        // The default cursor is rendered at the right scale for each output,
+                        // which means that it may have a different hotspot for each output.
+                        let cursor_scale = output.current_scale().integer_scale();
+                        let cursor = self
+                            .cursor_manager
+                            .get_cursor_with_name(icon, cursor_scale)
+                            .unwrap_or_else(|| {
+                                self.cursor_manager.get_default_cursor(cursor_scale)
+                            });
 
-                    if let Some(mut overlap) = geo.intersection(bbox) {
-                        overlap.loc -= surface_pos;
-                        dnd_scale = f64::max(dnd_scale, output.current_scale().fractional_scale());
-                        // FIXME: using the largest overlapping or "primary" output transform would
-                        // make more sense here.
-                        dnd_transform = output.current_transform();
-                        output_update(output, Some(overlap), surface);
-                    } else {
-                        output_update(output, None, surface);
+                        // For simplicity, we always use frame 0 for this computation. Let's hope
+                        // the hotspot doesn't change between frames.
+                        let frame = &cursor.frames()[0];
+                        let hotspot = XCursor::hotspot(frame).to_logical(cursor_scale);
+
+                        // Rounding matches render_pointer().
+                        let pos = (pointer_pos - geo.loc - hotspot.to_f64())
+                            .to_physical_precise_round(output_scale)
+                            .to_logical(output_scale)
+                            + geo.loc;
+                        let size = Size::new(f64::from(frame.width), f64::from(frame.height))
+                            / f64::from(cursor_scale);
+                        let bbox = Rectangle::new(pos, size);
+                        overlaps = geo.intersection(bbox).is_some();
+                    }
+
+                    if overlaps {
+                        self.outputs_overlapping_pointer.push(output.clone());
                     }
                 }
 
-                with_states(surface, |data| {
-                    send_scale_transform(
-                        surface,
-                        data,
-                        output::Scale::Fractional(dnd_scale),
-                        dnd_transform,
-                    );
-                });
+                if let Some(dnd_icon) = &self.dnd_icon {
+                    let surface = &dnd_icon.surface;
+                    with_states(surface, |data| {
+                        send_scale_transform(
+                            surface,
+                            data,
+                            output::Scale::Fractional(dnd_scale),
+                            dnd_transform,
+                        );
+                    });
+                }
             }
         }
     }
@@ -4900,6 +5250,58 @@ impl Clarion {
         }
     }
 
+    /// Pointer handling for the Stage Manager rail. The rail keeps itself
+    /// open for a delay after the pointer leaves; this wrapper also arms the
+    /// timer that wakes the compositor when that delay expires.
+    pub fn stage_manager_pointer_moved(
+        &mut self,
+        output: &Output,
+        pos: Point<f64, Logical>,
+    ) -> bool {
+        let mut changed = self.stage_manager_ui.tick();
+        changed |= self.stage_manager_ui.pointer_moved(output, pos);
+        self.schedule_stage_manager_hide();
+        changed
+    }
+
+    pub fn stage_manager_pointer_left(&mut self) -> bool {
+        let mut changed = self.stage_manager_ui.tick();
+        changed |= self.stage_manager_ui.pointer_left();
+        self.schedule_stage_manager_hide();
+        changed
+    }
+
+    fn schedule_stage_manager_hide(&mut self) {
+        let deadline = self.stage_manager_ui.next_hide_deadline();
+        if deadline == self.stage_manager_hide_deadline
+            && (deadline.is_none() || self.stage_manager_hide_timer.is_some())
+        {
+            return;
+        }
+        if let Some(token) = self.stage_manager_hide_timer.take() {
+            self.event_loop.remove(token);
+        }
+        self.stage_manager_hide_deadline = deadline;
+        let Some(deadline) = deadline else {
+            return;
+        };
+        let remaining = deadline.saturating_sub(self.stage_manager_ui.now_unadjusted());
+        let timer = Timer::from_duration(remaining);
+        match self.event_loop.insert_source(timer, |_, _, state| {
+            state.clarion.stage_manager_hide_timer = None;
+            state.clarion.stage_manager_hide_deadline = None;
+            if state.clarion.stage_manager_ui.tick() {
+                state.clarion.queue_redraw_all();
+            }
+            // Another output may still have a later deadline.
+            state.clarion.schedule_stage_manager_hide();
+            TimeoutAction::Drop
+        }) {
+            Ok(token) => self.stage_manager_hide_timer = Some(token),
+            Err(error) => warn!("error scheduling Stage Manager hide: {error:?}"),
+        }
+    }
+
     pub fn advance_animations(&mut self) {
         let _span = clarion_tracy_span!("Clarion::advance_animations");
 
@@ -4908,6 +5310,7 @@ impl Clarion {
         self.exit_confirm_dialog.advance_animations();
         self.screenshot_ui.advance_animations();
         self.window_mru_ui.advance_animations();
+        self.stage_manager_ui.advance_animations();
 
         let locking = !matches!(self.lock_state, LockState::Unlocked);
         let overview_disabled = {
@@ -4924,8 +5327,59 @@ impl Clarion {
     }
 
     pub fn update_render_elements(&mut self, output: Option<&Output>) {
+        // Released windows stay hidden until their expand animation lands;
+        // switching Stage Manager back on cancels any flight in progress.
+        if self.layout.stage_manager_is_on() {
+            self.stage_manager_ui.cancel_restores();
+        } else {
+            let outputs: Vec<Output> = self.output_state.keys().cloned().collect();
+            for restore_output in outputs {
+                if self.stage_manager_ui.restore_finished(&restore_output) {
+                    self.layout.stage_manager_restore_done(&restore_output);
+                }
+            }
+        }
+        // Stage swap cleanup runs every frame, not only on input events: the
+        // hidden outgoing window must come back as soon as the flight lands.
+        if let Some(swap_output) = self.stage_swap_output.clone() {
+            if self.stage_manager_ui.swap_finished(&swap_output) {
+                self.layout.stage_manager_unhide(&swap_output);
+                self.stage_swap_output = None;
+                self.queue_redraw_all();
+            }
+        }
         self.update_xray_render_elements(output);
         self.layout.update_render_elements(output);
+        // Windows that just left the stage shrink into the rail instead of
+        // disappearing between frames.
+        let collect = self.layout.take_stage_collect();
+        if !collect.is_empty() {
+            let mut by_output: OutputFlights = HashMap::new();
+            for (collect_output, core_id, from) in collect {
+                by_output
+                    .entry(collect_output)
+                    .or_default()
+                    .push((core_id, from));
+            }
+            for (collect_output, windows) in by_output {
+                self.stage_manager_ui.begin_collect(&collect_output, &windows);
+                self.queue_redraw(&collect_output);
+            }
+        }
+        let restore = self.layout.take_stage_restore();
+        if !restore.is_empty() {
+            let mut by_output: OutputFlights = HashMap::new();
+            for (restore_output, core_id, to) in restore {
+                by_output
+                    .entry(restore_output)
+                    .or_default()
+                    .push((core_id, to));
+            }
+            for (restore_output, windows) in by_output {
+                self.stage_manager_ui.begin_restore(&restore_output, &windows);
+                self.queue_redraw(&restore_output);
+            }
+        }
         for (out, state) in &mut self.output_state {
             if output.is_none_or(|output| out == output) {
                 crate::scene::lifecycle::update_transition(out, state.screen_transition.as_mut());
@@ -4981,6 +5435,131 @@ impl Clarion {
         }
     }
 
+    /// Handle a click on the Stage Manager rail. Returns whether the click was
+    /// consumed.
+    ///
+    /// The clicked window takes the stage, the previous stage window is folded
+    /// into the rail, and the rail stays open while the pointer remains inside
+    /// it.
+    pub fn stage_manager_click(&mut self, output: &Output, pos: Point<f64, Logical>) -> bool {
+        // The close badge wins over the card swap: clicking it must not bring
+        // the window on stage on the way out.
+        if let Some(core_id) = self.stage_manager_ui.close_at(output, pos) {
+            let window = self
+                .layout
+                .windows()
+                .find_map(|(_, window)| (window.core_id() == core_id).then_some(window));
+            if let Some(window) = window {
+                window.toplevel().send_close();
+            }
+            return true;
+        }
+        let Some(core_id) = self.stage_manager_ui.card_at(output, pos) else {
+            return false;
+        };
+        let Some((window, area, stage)) = ({
+            let Some(monitor) = self.layout.monitor_for_output(output) else {
+                return false;
+            };
+            let workspace = monitor.active_workspace_ref();
+            let active_core = workspace.active_window().map(|window| window.core_id());
+            let stage = active_core.and_then(|active| {
+                workspace
+                    .tiles_with_render_positions()
+                    .find(|(tile, _, visible)| *visible && tile.window().core_id() == active)
+                    .map(|(tile, pos, _)| {
+                        (
+                            active,
+                            tile.window_size(),
+                            Rectangle::new(pos + tile.window_loc(), tile.window_size()),
+                        )
+                    })
+            });
+            let window = self.layout.windows().find_map(|(_, window)| {
+                (window.core_id() == core_id).then(|| window.window.clone())
+            });
+            window.map(|window| (window, monitor.working_area(), stage))
+        }) else {
+            return false;
+        };
+
+        let Some(card_rect) = self.stage_manager_ui.card_rect(output, core_id) else {
+            return false;
+        };
+        let incoming_size = self
+            .layout
+            .windows()
+            .find_map(|(_, window)| (window.core_id() == core_id).then(|| window.size().to_f64()))
+            .unwrap_or(Size::from((1., 1.)));
+
+        self.layout.activate_window(&window);
+        self.layout.focus_output(output);
+
+        // Let the focus change settle (column scroll, width, ...) before
+        // capturing the destination, so the animation targets where the window
+        // actually ends up rather than its previous/initial position.
+        self.clock.set_complete_instantly(true);
+        self.layout.advance_animations();
+        self.layout.update_render_elements(None);
+        self.clock.set_complete_instantly(false);
+
+        let target = self
+            .layout
+            .monitor_for_output(output)
+            .and_then(|monitor| {
+                let workspace = monitor.active_workspace_ref();
+                self.layout
+                    .windows()
+                    .find_map(|(_, mapped)| {
+                        (mapped.core_id() == core_id).then(|| workspace.stage_target_rect(&mapped.window))
+                    })
+                    .flatten()
+            })
+            .unwrap_or_else(|| card_rect);
+        // Same sizing source as the rail plan: the window's on-screen rect.
+        let on_screen: Vec<(u64, Size<f64, Logical>)> = self
+            .layout
+            .monitor_for_output(output)
+            .map(|monitor| {
+                let workspace = monitor.active_workspace_ref();
+                self.layout
+                    .stage_manager_windows(output)
+                    .into_iter()
+                    .map(|window| {
+                        let size = workspace
+                            .window_render_rect(&window.window)
+                            .map(|rect| rect.size)
+                            .unwrap_or_else(|| window.size().to_f64());
+                        (window.core_id(), size)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let parked: Vec<(u64, Size<f64, Logical>)> = on_screen
+            .into_iter()
+            .filter(|(id, _)| *id != core_id)
+            .collect();
+
+        if let Some((outgoing, size, from)) = stage {
+            if outgoing != core_id {
+                // Both real windows are hidden while their copies animate.
+                self.layout
+                    .stage_manager_hide(output, [Some(outgoing), Some(core_id)]);
+                self.stage_manager_ui.begin_swap(
+                    output,
+                    area,
+                    (outgoing, size, from),
+                    (core_id, incoming_size, card_rect),
+                    target,
+                    &parked,
+                );
+                self.stage_swap_output = Some(output.clone());
+            }
+        }
+        self.queue_redraw_all();
+        true
+    }
+
     /// Project only the state needed to compose this output. Scene code cannot
     /// reach protocol mutation, input dispatch, event-loop or device scheduling.
     pub(crate) fn scene_for_output<'a>(
@@ -5013,6 +5592,10 @@ impl Clarion {
                 screenshot: &self.screenshot_ui,
                 hotkeys: &self.hotkey_overlay,
                 window_switcher: &self.window_mru_ui,
+                stage_manager: &self.stage_manager_ui,
+                stage_rail: self
+                    .stage_manager_ui
+                    .plan(output, &self.layout, self.config.borrow().animations.off),
             },
             pointer: self.pointer_scene(output),
             locked: self.is_locked(),
@@ -5111,6 +5694,7 @@ impl Clarion {
             || self.exit_confirm_dialog.are_animations_ongoing()
             || self.screenshot_ui.are_animations_ongoing()
             || self.window_mru_ui.are_animations_ongoing_on(output)
+            || self.stage_manager_ui.are_animations_ongoing_on(output)
             || self.output_state[output].screen_transition.is_some()
             || (!idle
                 && (self.cursor_animation_visible_on_output(output)
@@ -5210,6 +5794,23 @@ impl Clarion {
             self.send_frame_callbacks(output);
         }
         let needs_capture = self.screencopy_state.has_queued_for_output(output);
+        let needs_capture = needs_capture
+            || self.image_copy_sessions.iter().any(|s| {
+                s.pending_frame.is_some()
+                    && crate::handlers::image_copy_capture::source_session_output(
+                        self,
+                        &s.session.source(),
+                    )
+                    .is_some_and(|source_output| source_output == *output)
+            })
+            || self.image_copy_cursor_sessions.iter().any(|s| {
+                s.pending_frame.is_some()
+                    && crate::handlers::image_copy_capture::source_session_output(
+                        self,
+                        &s.session.source(),
+                    )
+                    .is_some_and(|source_output| source_output == *output)
+            });
         #[cfg(feature = "xdp-gnome-screencast")]
         let needs_capture = needs_capture || self.casting.casts.iter().any(|cast| cast.is_active());
         // On a TTY, acquiring the primary GLES renderer can set up its context. Avoid that work
@@ -5239,6 +5840,21 @@ impl Clarion {
                         }
 
                         self.render_for_screencopy_with_damage(renderer, output);
+                        self.render_for_image_copy_capture(
+                            renderer,
+                            output,
+                            target_presentation_time,
+                        );
+                        self.render_windows_for_image_copy_capture(
+                            renderer,
+                            output,
+                            target_presentation_time,
+                        );
+                        self.render_for_image_copy_cursor_capture(
+                            renderer,
+                            output,
+                            target_presentation_time,
+                        );
                     }
                     crate::render_helpers::renderer::AnyRenderer::Native(renderer) => {
                         #[cfg(feature = "xdp-gnome-screencast")]
@@ -5251,6 +5867,21 @@ impl Clarion {
                             );
                         }
                         self.render_for_screencopy_with_damage(renderer, output);
+                        self.render_for_image_copy_capture(
+                            renderer,
+                            output,
+                            target_presentation_time,
+                        );
+                        self.render_windows_for_image_copy_capture(
+                            renderer,
+                            output,
+                            target_presentation_time,
+                        );
+                        self.render_for_image_copy_cursor_capture(
+                            renderer,
+                            output,
+                            target_presentation_time,
+                        );
                     }
                 }
             });
@@ -5337,19 +5968,33 @@ impl Clarion {
             return;
         }
 
-        let current = self.layout.windows_for_output(output).any(|mapped| {
-            mapped.rules().variable_refresh_rate == Some(true) && {
-                let mut visible = false;
-                mapped.window.with_surfaces(|surface, states| {
-                    if !visible
-                        && surface_primary_scanout_output(surface, states).as_ref() == Some(output)
-                    {
-                        visible = true;
-                    }
-                });
-                visible
-            }
-        });
+        // Check fullscreen-only first as it's cheaper. Overlay layers and floating
+        // windows may still be visible without disabling VRR.
+        let current = self
+            .layout
+            .monitor_for_output(output)
+            .and_then(|monitor| monitor.fullscreen_window_above_top_layer())
+            .is_some_and(|mapped| {
+                mapped.rules().variable_refresh_rate == Some(VrrRule::FullscreenOnly)
+            });
+
+        let current = current
+            || self.layout.windows_for_output(output).any(|mapped| {
+                mapped.rules().variable_refresh_rate == Some(VrrRule::On) && {
+                    let mut visible = false;
+                    mapped.window.with_surfaces(|surface, states| {
+                        if visible {
+                            return;
+                        }
+
+                        if surface_primary_scanout_output(surface, states).as_ref() == Some(output)
+                        {
+                            visible = true;
+                        }
+                    });
+                    visible
+                }
+            });
 
         backend.set_output_on_demand_vrr(
             &mut crate::platform::device_bridge::DeviceCoordinator::new(self),
@@ -5635,6 +6280,10 @@ impl Clarion {
     }
 
     pub fn send_frame_callbacks(&mut self, output: &Output) {
+        if !self.monitors_active {
+            return;
+        }
+
         let _span = clarion_tracy_span!("Clarion::send_frame_callbacks");
 
         let state = self.output_state.get(output).unwrap();
@@ -6255,6 +6904,800 @@ impl Clarion {
         });
 
         self.screencopy_state = screencopy_state;
+    }
+
+    pub(crate) fn render_for_image_copy_capture<R>(
+        &mut self,
+        renderer: &mut R,
+        output: &Output,
+        target_presentation_time: Duration,
+    ) where
+        R: crate::platform::pixel_readback::DeferredCaptureRenderer
+            + Offscreen<<R as RendererSuper>::TextureId>
+            + Bind<<R as RendererSuper>::TextureId>,
+        OutputRenderElements<R>: RenderElement<R>,
+        for<'a> R::Framebuffer<'a>: Texture,
+    {
+        let _span = clarion_tracy_span!("Clarion::render_for_image_copy_capture");
+
+        let Some(mode) = output.current_mode() else {
+            return;
+        };
+        let size = mode.size;
+        let scale: Scale<f64> = output.current_scale().fractional_scale().into();
+        let transform = output.current_transform();
+
+        let mut sessions = mem::take(&mut self.image_copy_sessions);
+
+        // Sessions on a single output only differ by whether they capture the
+        // cursor, so at most two renders are needed regardless of how many
+        // clients are capturing.
+        let mut cached_elements: [Option<Vec<OutputRenderElements<R>>>; 2] = [None, None];
+
+        for s in &mut sessions {
+            if s.pending_frame.is_none() {
+                continue;
+            }
+
+            let Some(s_output) =
+                crate::handlers::image_copy_capture::source_output(&s.session.source())
+            else {
+                continue;
+            };
+            if s_output != *output {
+                continue;
+            }
+
+            crate::handlers::image_copy_capture::reset_damage_tracker_if_changed(
+                &mut s.damage_tracker,
+                size,
+                scale,
+                transform,
+            );
+
+            let draw_cursor = s.session.draw_cursor();
+            let cached = &mut cached_elements[usize::from(draw_cursor)];
+            let elements = cached.get_or_insert_with(|| {
+                let ctx = RenderCtx {
+                    renderer: &mut *renderer,
+                    target: RenderTarget::ScreenCapture,
+                    xray: None,
+                };
+                let mut elements = Vec::new();
+                self.render(ctx, output, draw_cursor, &mut |elem| elements.push(elem));
+                elements
+            });
+
+            let (damage, states) = match s.damage_tracker.damage_output(1, elements.as_slice()) {
+                Ok(result) => result,
+                Err(err) => {
+                    warn!("error tracking image copy capture damage: {err:?}");
+                    continue;
+                }
+            };
+            let Some(damage) = damage else {
+                // No damage, capture the frame later.
+                continue;
+            };
+
+            // Convert from Physical coordinates back to Buffer coordinates.
+            let physical_size = transform.transform_size(size);
+            let damage: Vec<Rectangle<i32, BufferCoords>> = damage
+                .iter()
+                .map(|dmg| {
+                    dmg.to_logical(1)
+                        .to_buffer(1, transform.invert(), &physical_size.to_logical(1))
+                })
+                .collect();
+
+            let ok = self.capture_image_copy_frame(
+                renderer,
+                &mut s.pending_frame,
+                &mut s.damage_tracker,
+                damage,
+                transform,
+                Size::<i32, BufferCoords>::from((size.w, size.h)),
+                s.stream_id,
+                output,
+                elements.as_slice(),
+                states,
+                target_presentation_time,
+            );
+            if !ok {
+                // Report full damage next time.
+                s.damage_tracker = OutputDamageTracker::new(size, scale, transform);
+            }
+        }
+        if !self.image_copy_sessions.is_empty() {
+            error!("session added while rendering image copy capture frame");
+            sessions.append(&mut self.image_copy_sessions);
+        }
+        self.image_copy_sessions = sessions;
+    }
+
+    /// Resets a capture session's damage tracker after a late readback failure,
+    /// so the next frame reports full damage instead of waiting forever.
+    fn reset_image_copy_damage_for_stream(&mut self, stream_id: CastStreamId) {
+        fn reset(tracker: &mut OutputDamageTracker) {
+            let mode = tracker.mode().clone();
+            if let Ok((size, scale, transform)) = mode.try_into() {
+                *tracker = OutputDamageTracker::new(size, scale, transform);
+            }
+        }
+
+        for s in &mut self.image_copy_sessions {
+            if s.stream_id == stream_id {
+                reset(&mut s.damage_tracker);
+            }
+        }
+        for s in &mut self.image_copy_cursor_sessions {
+            if s.stream_id == stream_id {
+                reset(&mut s.damage_tracker);
+            }
+        }
+    }
+
+    /// Renders and submits one image-copy-capture frame.
+    ///
+    /// Returns whether the frame was submitted successfully. On failure the
+    /// caller must reset the damage tracker so the next frame reports full
+    /// damage.
+    fn capture_image_copy_frame<R, E>(
+        &mut self,
+        renderer: &mut R,
+        pending_frame: &mut Option<Frame>,
+        damage_tracker: &mut OutputDamageTracker,
+        damage: Vec<Rectangle<i32, BufferCoords>>,
+        transform: Transform,
+        buffer_size: Size<i32, BufferCoords>,
+        stream_id: CastStreamId,
+        output: &Output,
+        elements: &[E],
+        states: RenderElementStates,
+        target_presentation_time: Duration,
+    ) -> bool
+    where
+        R: crate::platform::pixel_readback::DeferredCaptureRenderer
+            + Offscreen<<R as RendererSuper>::TextureId>
+            + Bind<<R as RendererSuper>::TextureId>,
+        E: RenderElement<R>,
+        for<'a> R::Framebuffer<'a>: Texture,
+    {
+        let frame = pending_frame.take().unwrap();
+        let buffer = frame.buffer();
+
+        // Smithay only validates that the buffer is at least the requested
+        // size, but the render helpers need an exact match. Report a constraint
+        // failure so clients can renegotiate instead of retrying forever.
+        let size_matches = if let Ok(dmabuf) = smithay::wayland::dmabuf::get_dmabuf(&buffer) {
+            dmabuf.width() == buffer_size.w as u32 && dmabuf.height() == buffer_size.h as u32
+        } else {
+            smithay::wayland::shm::with_buffer_contents(&buffer, |_, _, data| {
+                data.width == buffer_size.w && data.height == buffer_size.h
+            })
+            .unwrap_or(false)
+        };
+        if !size_matches {
+            frame.fail(CaptureFailureReason::BufferConstraints);
+            return false;
+        }
+
+        if let Ok(dmabuf) = smithay::wayland::dmabuf::get_dmabuf(&buffer) {
+            let dmabuf = dmabuf.clone();
+            let res = crate::render_helpers::render_to_dmabuf(
+                renderer,
+                damage_tracker,
+                dmabuf,
+                elements,
+                states,
+            );
+            match res {
+                Ok(sync) => {
+                    crate::handlers::image_copy_capture::frame_success_after_sync(
+                        frame,
+                        transform,
+                        damage,
+                        target_presentation_time,
+                        sync,
+                        &self.event_loop,
+                    );
+                    true
+                }
+                Err(err) => {
+                    warn!("error rendering image copy capture dmabuf: {err:?}");
+                    frame.fail(CaptureFailureReason::Unknown);
+                    false
+                }
+            }
+        } else {
+            let res = crate::render_helpers::prepare_shm_texture(
+                renderer,
+                damage_tracker,
+                &buffer,
+                elements,
+                states,
+            )
+            .and_then(|texture| {
+                let fourcc = crate::render_helpers::shm_capture_fourcc(&buffer)
+                    .context("invalid SHM capture buffer format")?;
+                let job = renderer.enqueue_pixels(
+                    &texture,
+                    Rectangle::from_size(texture.size()),
+                    fourcc,
+                )?;
+                Ok(job)
+            });
+
+            match res {
+                Ok(job) => {
+                    let size = Size::<i32, Physical>::from((buffer_size.w, buffer_size.h));
+                    let buffer = buffer.clone();
+                    let output = output.clone();
+                    let res =
+                        self.enqueue_pixel_readback(Some(output), job, move |state, result| {
+                            let result = result.and_then(|bytes| {
+                                crate::render_helpers::write_shm_pixels(&buffer, size, &bytes)
+                                    .map_err(|error| error.to_string())
+                            });
+                            match result {
+                                Ok(()) => {
+                                    frame.success(transform, damage, target_presentation_time)
+                                }
+                                Err(err) => {
+                                    warn!("error completing image copy capture: {err}");
+                                    frame.fail(CaptureFailureReason::Unknown);
+                                    state.clarion.reset_image_copy_damage_for_stream(stream_id);
+                                }
+                            }
+                        });
+                    if let Err(err) = res {
+                        warn!("error registering image copy capture readback: {err:?}");
+                        false
+                    } else {
+                        true
+                    }
+                }
+                Err(err) => {
+                    warn!("error rendering image copy capture SHM texture: {err:?}");
+                    frame.fail(CaptureFailureReason::Unknown);
+                    false
+                }
+            }
+        }
+    }
+
+    /// Renders pending image-copy-capture frames for window sources.
+    pub(crate) fn render_windows_for_image_copy_capture<R>(
+        &mut self,
+        renderer: &mut R,
+        output: &Output,
+        target_presentation_time: Duration,
+    ) where
+        R: crate::platform::pixel_readback::DeferredCaptureRenderer
+            + Offscreen<<R as RendererSuper>::TextureId>
+            + Bind<<R as RendererSuper>::TextureId>,
+        crate::scene::WindowImageCopyCaptureRenderElement<R>: RenderElement<R>,
+        for<'a> R::Framebuffer<'a>: Texture,
+    {
+        let _span = clarion_tracy_span!("Clarion::render_windows_for_image_copy_capture");
+
+        let scale: Scale<f64> = output.current_scale().fractional_scale().into();
+
+        let mut sessions = mem::take(&mut self.image_copy_sessions);
+        for s in &mut sessions {
+            if s.pending_frame.is_none() {
+                continue;
+            }
+
+            let source = s.session.source();
+            let Some(id) = crate::handlers::image_copy_capture::source_mapped_id(&source) else {
+                continue;
+            };
+
+            if crate::handlers::image_copy_capture::source_window_is_minimized(self, &source) {
+                // Keep the session alive, but pause frames while the window is
+                // hidden so that we don't expose its contents.
+                if let Some(frame) = s.pending_frame.take() {
+                    frame.fail(CaptureFailureReason::Unknown);
+                }
+                continue;
+            }
+
+            let Some((mapped, Some(win_output))) = self.find_mapped_output_by_id(id) else {
+                continue;
+            };
+            if win_output != output {
+                continue;
+            }
+
+            let bbox = mapped
+                .window
+                .bbox_with_popups()
+                .to_physical_precise_up(scale);
+            let size = bbox.size;
+            let buffer_size = Size::<i32, BufferCoords>::from((size.w, size.h));
+
+            crate::handlers::image_copy_capture::reset_damage_tracker_if_changed(
+                &mut s.damage_tracker,
+                size,
+                scale,
+                Transform::Normal,
+            );
+
+            let mut elements = Vec::new();
+            if s.session.draw_cursor() && self.pointer_visibility.is_visible() {
+                // Pointer elements are at output-local physical coords.
+                // Relocate by -win_pos - bbox.loc to make them buffer-relative.
+                if let Some((_, win_pos)) = self.pointer_pos_for_window_cast(mapped) {
+                    let buf_pos = win_pos + bbox.loc.to_f64().to_logical(scale);
+                    let pos = buf_pos.to_physical_precise_round(scale).upscale(-1);
+                    self.render_pointer(renderer, output, &mut |elem| {
+                        elements.push(crate::scene::WindowImageCopyCaptureRenderElement::Pointer(
+                            RelocateRenderElement::from_element(elem, pos, Relocate::Relative),
+                        ));
+                    });
+                }
+            }
+
+            mapped.render_for_screen_cast(
+                renderer,
+                scale,
+                RenderTarget::ScreenCapture,
+                &mut |elem| {
+                    elements.push(crate::scene::WindowImageCopyCaptureRenderElement::Window(
+                        elem,
+                    ));
+                },
+            );
+
+            let (damage, states) = match s.damage_tracker.damage_output(1, &elements) {
+                Ok(result) => result,
+                Err(err) => {
+                    warn!("error tracking window image copy capture damage: {err:?}");
+                    continue;
+                }
+            };
+            let Some(damage) = damage else {
+                // No damage, capture the frame later.
+                continue;
+            };
+
+            // The window buffer has no transform and is at the same scale as
+            // the output, so physical damage maps directly to buffer damage.
+            let damage: Vec<Rectangle<i32, BufferCoords>> = damage
+                .iter()
+                .map(|dmg| {
+                    Rectangle::new(
+                        (dmg.loc.x, dmg.loc.y).into(),
+                        (dmg.size.w, dmg.size.h).into(),
+                    )
+                })
+                .collect();
+
+            let ok = self.capture_image_copy_frame(
+                renderer,
+                &mut s.pending_frame,
+                &mut s.damage_tracker,
+                damage,
+                Transform::Normal,
+                buffer_size,
+                s.stream_id,
+                output,
+                &elements,
+                states,
+                target_presentation_time,
+            );
+            if !ok {
+                // Report full damage next time.
+                s.damage_tracker = OutputDamageTracker::new(size, scale, Transform::Normal);
+            }
+        }
+
+        if !self.image_copy_sessions.is_empty() {
+            error!("session added while rendering image copy capture frame");
+            sessions.append(&mut self.image_copy_sessions);
+        }
+        self.image_copy_sessions = sessions;
+    }
+
+    /// Renders the cursor into an offscreen cursor-sized buffer.
+    pub(crate) fn render_cursor_for_capture<R: ClarionRenderer>(
+        &self,
+        renderer: &mut R,
+        output: &Output,
+    ) -> Option<(
+        Vec<RelocateRenderElement<PointerRenderElements<R>>>,
+        crate::handlers::image_copy_capture::CursorCaptureGeometry,
+    )> {
+        let output_scale = output.current_scale();
+        let scale = Scale::from(output_scale.fractional_scale());
+
+        let mut elements = Vec::new();
+        self.render_pointer(renderer, output, &mut |elem| elements.push(elem));
+
+        // We need the elements at (0, 0) for damage tracking.
+        let geo = crate::render_helpers::encompassing_geo(scale, elements.iter());
+        let off = geo.loc.upscale(-1);
+
+        let elements = elements
+            .into_iter()
+            .map(|elem| RelocateRenderElement::from_element(elem, off, Relocate::Relative))
+            .collect();
+
+        let output_loc = self.global_space.output_geometry(output)?.loc;
+        let pointer = self.seat.get_pointer()?;
+        let pointer_loc = self
+            .tablet_cursor_location
+            .unwrap_or_else(|| pointer.current_location());
+        let hotspot =
+            (pointer_loc - output_loc.to_f64()).to_physical_precise_round(scale) - geo.loc;
+
+        let mut size = Size::<i32, BufferCoords>::new(geo.size.w, geo.size.h);
+        let hotspot = Point::<i32, BufferCoords>::from((hotspot.x, hotspot.y));
+
+        // Fall back to the nominal cursor size when the cursor is currently
+        // hidden or has no buffer, so that the session always has valid
+        // constraints.
+        if size.is_empty() {
+            let int_scale = output_scale.integer_scale();
+            let fallback = i32::from(self.config.borrow().cursor.xcursor_size) * int_scale;
+            size = Size::from((fallback, fallback));
+        }
+
+        let geometry = crate::handlers::image_copy_capture::CursorCaptureGeometry { size, hotspot };
+        Some((elements, geometry))
+    }
+
+    /// Sends cursor position, hotspot and size to cursor sessions independently
+    /// of the cursor image.
+    pub fn refresh_image_copy_cursor_sessions(&mut self) {
+        if self.image_copy_cursor_sessions.is_empty() {
+            return;
+        }
+
+        let _span = clarion_tracy_span!("Clarion::refresh_image_copy_cursor_sessions");
+
+        let pointer_pos = self
+            .tablet_cursor_location
+            .unwrap_or_else(|| self.seat.get_pointer().unwrap().current_location());
+
+        let mut sessions = mem::take(&mut self.image_copy_cursor_sessions);
+        for s in &mut sessions {
+            let source = s.session.source();
+
+            let (mapped, output) =
+                if let Some(id) = crate::handlers::image_copy_capture::source_mapped_id(&source) {
+                    let Some((mapped, Some(output))) = self.find_mapped_output_by_id(id) else {
+                        s.session.set_cursor_pos(None);
+                        continue;
+                    };
+                    (Some(mapped), output.clone())
+                } else {
+                    let Some(output) = crate::handlers::image_copy_capture::source_output(&source)
+                    else {
+                        s.session.set_cursor_pos(None);
+                        continue;
+                    };
+                    (None, output)
+                };
+
+            let Some(output_geo) = self.global_space.output_geometry(&output) else {
+                s.session.set_cursor_pos(None);
+                continue;
+            };
+
+            let scale = Scale::from(output.current_scale().fractional_scale());
+
+            let pos = if !self.pointer_visibility.is_visible() {
+                None
+            } else if let Some(mapped) = mapped {
+                // For window casts, require pointer focus like PipeWire does, so
+                // we don't leak the pointer position when it is over another
+                // window.
+                self.pointer_pos_for_window_cast(mapped)
+                    .map(|(pointer_pos, win_pos)| {
+                        let bbox: Rectangle<i32, Physical> = mapped
+                            .window
+                            .bbox_with_popups()
+                            .to_physical_precise_up(scale);
+                        let buf_pos = win_pos + bbox.loc.to_f64().to_logical(scale);
+                        let ipos: Point<i32, Physical> =
+                            (pointer_pos - output_geo.loc.to_f64() - buf_pos)
+                                .to_physical_precise_round(scale);
+                        Point::from((ipos.x, ipos.y))
+                    })
+            } else {
+                // The image capture protocol considers the cursor entered when
+                // any part of the image intersects the output, so the position
+                // may be negative or past the edge.
+                self.outputs_overlapping_pointer.contains(&output).then(|| {
+                    let pos: Point<i32, Physical> =
+                        (pointer_pos - output_geo.loc.to_f64()).to_physical_precise_round(scale);
+                    Point::from((pos.x, pos.y))
+                })
+            };
+            s.session.set_cursor_pos(pos);
+        }
+        if !self.image_copy_cursor_sessions.is_empty() {
+            error!("session added while refreshing image copy cursor sessions");
+            sessions.append(&mut self.image_copy_cursor_sessions);
+        }
+        self.image_copy_cursor_sessions = sessions;
+    }
+
+    /// Drops dead image-copy-capture sessions and renegotiates constraints when
+    /// the source size or output scale changes.
+    pub fn refresh_image_copy_capture(&mut self, backend: &mut crate::backend::Backend) {
+        if self.image_copy_sessions.is_empty() && self.image_copy_cursor_sessions.is_empty() {
+            return;
+        }
+
+        let _span = clarion_tracy_span!("Clarion::refresh_image_copy_capture");
+
+        fn live_output(clarion: &Clarion, source: &ImageCaptureSource) -> Option<Output> {
+            crate::handlers::image_copy_capture::source_output(source)
+                .filter(|output| clarion.output_state.contains_key(output))
+        }
+
+        let mut sessions = mem::take(&mut self.image_copy_sessions);
+        sessions.retain_mut(|s| {
+            use crate::handlers::image_copy_capture::{
+                output_capture_constraints, primary_dmabuf_constraints, source_mapped_id,
+                source_window_is_minimized, window_capture_constraints,
+            };
+
+            let source = s.session.source();
+            if source_window_is_minimized(self, &source) {
+                if let Some(frame) = s.pending_frame.take() {
+                    frame.fail(CaptureFailureReason::Unknown);
+                }
+                return true;
+            }
+
+            // This runs once per event loop iteration, and building the full
+            // constraints is expensive. We only compare the size, so a change
+            // in the dmabuf formats or device alone doesn't matter here.
+            let constraints = if let Some(id) = source_mapped_id(&source) {
+                let found = self
+                    .layout
+                    .windows()
+                    .find(|(_, mapped)| mapped.id() == id)
+                    .map(|(mon, mapped)| (mapped, mon.map(|mon| mon.output())));
+                let Some((mapped, output)) = found else {
+                    // The window was closed.
+                    return false;
+                };
+                let Some(output) = output else {
+                    // All outputs are gone, but the window is still there, so
+                    // the stream will resume once an output reappears.
+                    return true;
+                };
+                if !self.output_state.contains_key(output) {
+                    return false;
+                }
+
+                let scale = Scale::from(output.current_scale().fractional_scale());
+                let size = mapped
+                    .window
+                    .bbox_with_popups()
+                    .to_physical_precise_up(scale)
+                    .size;
+                let size = Size::<i32, BufferCoords>::from((size.w, size.h));
+                if s.session
+                    .current_constraints()
+                    .is_some_and(|c| c.size == size)
+                {
+                    return true;
+                }
+
+                let render_node = backend.primary_render_node();
+                let dma = primary_dmabuf_constraints(backend, output, render_node, true);
+                Some(window_capture_constraints(dma, mapped, output))
+            } else if let Some(output) = live_output(self, &source) {
+                let Some(mode) = output.current_mode() else {
+                    return false;
+                };
+                let size = Size::<i32, BufferCoords>::from((mode.size.w, mode.size.h));
+                if s.session.current_constraints().map(|c| c.size) == Some(size) {
+                    return true;
+                }
+
+                let render_node = backend.primary_render_node();
+                let dma = primary_dmabuf_constraints(backend, &output, render_node, false);
+                output_capture_constraints(dma, &output)
+            } else {
+                return false;
+            };
+            let Some(constraints) = constraints else {
+                return false;
+            };
+
+            // Cannot capture a frame for outdated constraints, so fail it
+            // before sending the new constraints (otherwise clients which
+            // re-negotiate on failure may miss the new `done`).
+            if let Some(frame) = s.pending_frame.take() {
+                frame.fail(CaptureFailureReason::BufferConstraints);
+            }
+            s.session.update_constraints(constraints);
+
+            true
+        });
+        if !self.image_copy_sessions.is_empty() {
+            error!("session added while refreshing image copy capture sessions");
+            sessions.append(&mut self.image_copy_sessions);
+        }
+        self.image_copy_sessions = sessions;
+
+        // Cursor session constraints are refreshed in
+        // render_for_image_copy_cursor_capture().
+        let mut cursor_sessions = mem::take(&mut self.image_copy_cursor_sessions);
+        cursor_sessions.retain_mut(|s| {
+            use crate::handlers::image_copy_capture::{
+                source_mapped_id, source_window_is_minimized,
+            };
+
+            let source = s.session.source();
+            if source_window_is_minimized(self, &source) {
+                s.session.set_cursor_pos(None);
+                if let Some(frame) = s.pending_frame.take() {
+                    frame.fail(CaptureFailureReason::Unknown);
+                }
+                return true;
+            }
+
+            if let Some(id) = source_mapped_id(&source) {
+                self.layout.windows().any(|(_, mapped)| mapped.id() == id)
+            } else {
+                live_output(self, &source).is_some()
+            }
+        });
+        if !self.image_copy_cursor_sessions.is_empty() {
+            error!("session added while refreshing image copy cursor sessions");
+            cursor_sessions.append(&mut self.image_copy_cursor_sessions);
+        }
+        self.image_copy_cursor_sessions = cursor_sessions;
+
+        self.image_copy_capture_state.cleanup();
+    }
+
+    /// Marks windows targeted by an active screencast as window-cast targets,
+    /// for `is-window-cast-target` window rules.
+    ///
+    /// This combines PipeWire casts and ext-image-copy-capture sessions.
+    pub fn refresh_image_copy_cast_window_rules(&mut self) {
+        self.layout.with_windows_mut(|mapped, _| {
+            let id = mapped.id();
+            let mut value = self
+                .image_copy_sessions
+                .iter()
+                .filter(|s| s.is_cast())
+                .any(|s| {
+                    crate::handlers::image_copy_capture::source_mapped_id(&s.session.source())
+                        == Some(id)
+                });
+
+            #[cfg(feature = "xdp-gnome-screencast")]
+            if !value {
+                let target = CastTarget::Window { id: id.get() };
+                // Find regardless of cast.is_active.
+                value = self.casting.casts.iter().any(|cast| cast.target == target);
+            }
+
+            mapped.set_is_window_cast_target(value);
+        });
+    }
+
+    /// Renders pending image-copy-capture frames for cursor sessions.
+    pub(crate) fn render_for_image_copy_cursor_capture<R>(
+        &mut self,
+        renderer: &mut R,
+        output: &Output,
+        target_presentation_time: Duration,
+    ) where
+        R: crate::platform::pixel_readback::DeferredCaptureRenderer
+            + Offscreen<<R as RendererSuper>::TextureId>
+            + Bind<<R as RendererSuper>::TextureId>,
+        RelocateRenderElement<PointerRenderElements<R>>: RenderElement<R>,
+        for<'a> R::Framebuffer<'a>: Texture,
+    {
+        let _span = clarion_tracy_span!("Clarion::render_for_image_copy_cursor_capture");
+
+        let scale: Scale<f64> = output.current_scale().fractional_scale().into();
+
+        // The cursor render is the same for all sessions on the output.
+        let mut cached_cursor = None;
+
+        let mut sessions = mem::take(&mut self.image_copy_cursor_sessions);
+        for s in &mut sessions {
+            if s.pending_frame.is_none() {
+                continue;
+            }
+
+            let Some(s_output) = crate::handlers::image_copy_capture::source_session_output(
+                self,
+                &s.session.source(),
+            ) else {
+                continue;
+            };
+            if s_output != *output {
+                continue;
+            }
+
+            if cached_cursor.is_none() {
+                let Some(cursor) = self.render_cursor_for_capture(renderer, output) else {
+                    continue;
+                };
+                cached_cursor = Some(cursor);
+            }
+            let (elements, geometry) = cached_cursor.as_mut().unwrap();
+
+            let size_changed = s
+                .session
+                .current_constraints()
+                .is_none_or(|c| (c.size.w, c.size.h) != (geometry.size.w, geometry.size.h));
+            if size_changed {
+                // Cannot capture a frame for outdated constraints, so fail it
+                // before sending the new constraints (otherwise clients which
+                // re-negotiate on failure may miss the new `done`).
+                if let Some(frame) = s.pending_frame.take() {
+                    frame.fail(CaptureFailureReason::BufferConstraints);
+                }
+                let constraints =
+                    crate::handlers::image_copy_capture::cursor_capture_constraints(geometry.size);
+                s.session.update_constraints(constraints);
+                continue;
+            }
+
+            // Buffer -> Physical
+            let size = Size::<i32, Physical>::new(geometry.size.w, geometry.size.h);
+
+            crate::handlers::image_copy_capture::reset_damage_tracker_if_changed(
+                &mut s.damage_tracker,
+                size,
+                scale,
+                Transform::Normal,
+            );
+
+            let (damage, states) = match s.damage_tracker.damage_output(1, elements.as_slice()) {
+                Ok(result) => result,
+                Err(err) => {
+                    warn!("error tracking cursor capture damage: {err:?}");
+                    continue;
+                }
+            };
+            if damage.is_none() {
+                // No change, capture the frame later.
+                continue;
+            }
+
+            s.session
+                .set_cursor_hotspot((geometry.hotspot.x, geometry.hotspot.y));
+
+            let full_damage = vec![Rectangle::from_size(geometry.size)];
+            let ok = self.capture_image_copy_frame(
+                renderer,
+                &mut s.pending_frame,
+                &mut s.damage_tracker,
+                full_damage,
+                Transform::Normal,
+                geometry.size,
+                s.stream_id,
+                output,
+                elements.as_slice(),
+                states,
+                target_presentation_time,
+            );
+            if !ok {
+                // Report full damage next time.
+                s.damage_tracker = OutputDamageTracker::new(size, scale, Transform::Normal);
+            }
+        }
+
+        if !self.image_copy_cursor_sessions.is_empty() {
+            error!("session added while rendering image copy cursor frame");
+            sessions.append(&mut self.image_copy_cursor_sessions);
+        }
+        self.image_copy_cursor_sessions = sessions;
     }
 
     pub(crate) fn render_for_screencopy_without_damage<R>(
@@ -7745,12 +9188,9 @@ impl Clarion {
 
         self.last_user_activity = Instant::now();
         if self.idle_policy.activity(self.last_user_activity) {
-            // The panels were off: switch them back on and repaint what the
-            // blanked frames never presented.
-            self.pending_dpms_blank = Some(false);
-            for output in self.global_space.outputs().cloned().collect::<Vec<_>>() {
-                self.queue_redraw(&output);
-            }
+            // The idle policy blanked the panels: switch them back on and
+            // repaint what the blanked frames never presented.
+            self.wake_monitors();
         }
         self.idle_notifier_state.notify_activity(&self.seat);
 
@@ -7771,18 +9211,32 @@ impl Clarion {
         match action {
             crate::idle::IdleAction::Lock => self.request_lock(),
             crate::idle::IdleAction::Suspend => self.request_suspend(),
-            crate::idle::IdleAction::Blank => self.pending_dpms_blank = Some(true),
+            crate::idle::IdleAction::Blank => {
+                self.monitors_blanked = true;
+                self.pending_dpms_blank = Some(true);
+            }
         }
     }
 
     /// Starts the configured locker. The session lock surface belongs to a
-    /// client, so the policy can only ask one to run.
-    fn request_lock(&mut self) {
+    /// client, so the policy can only ask one to run. This is the single path
+    /// for idle timeouts, `loginctl lock-session` and the Shell's lock action.
+    pub(crate) fn request_lock(&mut self) {
+        let already_locking = match &self.lock_state {
+            LockState::Unlocked => false,
+            LockState::WaitingForSurfaces { .. } | LockState::Locking(_) => true,
+            LockState::Locked(lock) => lock.is_alive(),
+        };
+        if already_locking {
+            debug!("lock: a locker is already locking or holding the session");
+            return;
+        }
+
         let Some(command) = self.idle_policy.lock_command() else {
-            warn!("idle: lock requested, but idle {{ lock-command }} is not configured");
+            warn!("lock requested, but idle {{ lock-command }} is not configured");
             return;
         };
-        debug!("idle: starting the lock command {command:?}");
+        debug!("lock: starting the lock command {command:?}");
         crate::utils::spawning::spawn(command, None);
     }
 

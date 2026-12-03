@@ -8,12 +8,14 @@ description = "Clarion native Rust desktop shell powered by GPUI"
 
 [dependencies]
 anyhow.workspace = true
+base64.workspace = true
 clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 gpui = { version = "=0.2.2", default-features = false, features = ["wayland"] }
 clarion-launcher = { path = "../clarion-launcher" }
 clarion-ipc = { path = "../clarion-ipc" }
+clarion-preferences = { path = "../clarion-preferences" }
 async-channel = "2.5"
 libc = "0.2"
 zbus = "5.18"
@@ -22,9 +24,17 @@ futures-lite = "2.6"
 wayland-client = "0.31.15"
 wayland-protocols = { version = "0.32.13", features = ["client", "staging"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+walkdir = "2.5"
 mime_guess = "2.0.5"
+# Rasterize the icon theme's file-type artwork (themes ship full-colour SVGs
+# the single-palette element renderer cannot honour).
+resvg = { version = "0.45.0", default-features = false, features = ["text", "system-fonts", "memmap-fonts", "raster-images"] }
 sha2 = "0.10"
 chrono = "0.4"
+# Zed keeps its recently opened workspaces in a SQLite database; the Dock menu
+# reads that table directly. Bundled SQLite keeps the Shell independent of a
+# system libsqlite3.
+rusqlite = { version = "0.40.2", features = ["bundled"] }
 unicode-segmentation = "1"
 tempfile = "3"
 uuid = { version = "1", features = ["v5"] }

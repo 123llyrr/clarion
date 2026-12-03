@@ -9,8 +9,8 @@ use calloop::generic::Generic;
 use calloop::{EventSource, Interest, Mode, PostAction, Readiness, Token, TokenFactory};
 use smithay::backend::input::{
     AbsolutePositionEvent, Axis, AxisRelativeDirection, AxisSource, ButtonState, Device,
-    DeviceCapability, Event, InputBackend, InputEvent, KeyState, KeyboardKeyEvent, Keycode,
-    PointerAxisEvent, PointerButtonEvent, PointerMotionAbsoluteEvent, TouchCancelEvent,
+    DeviceCapability, Event, InputBackend, InputEvent, InputTime, KeyState, KeyboardKeyEvent,
+    Keycode, PointerAxisEvent, PointerButtonEvent, PointerMotionAbsoluteEvent, TouchCancelEvent,
     TouchDownEvent, TouchEvent, TouchFrameEvent, TouchMotionEvent, TouchSlot, TouchUpEvent,
     UnusedEvent,
 };
@@ -100,8 +100,8 @@ pub struct TouchFrame {
 macro_rules! input_event {
     ($ty:ty) => {
         impl Event<NativeInput> for $ty {
-            fn time(&self) -> u64 {
-                self.time
+            fn time(&self) -> InputTime {
+                InputTime::from_micros(self.time)
             }
             fn device(&self) -> NativeDevice {
                 NativeDevice
@@ -165,6 +165,7 @@ impl PointerAxisEvent<NativeInput> for WheelEvent {
         match self.delta {
             MouseScrollDelta::LineDelta(..) => AxisSource::Wheel,
             MouseScrollDelta::PixelDelta(..) => AxisSource::Continuous,
+            _ => AxisSource::Continuous,
         }
     }
     fn relative_direction(&self, _: Axis) -> AxisRelativeDirection {
@@ -255,7 +256,7 @@ impl InputBackend for NativeInput {
 pub enum NativeWindowEvent {
     Resized(Size<i32, Physical>),
     Input(InputEvent<NativeInput>),
-    Focus,
+    Focus(bool),
     Redraw,
     CloseRequested,
 }
@@ -263,7 +264,7 @@ pub enum NativeWindowEvent {
 struct WindowState {
     attributes: WindowAttributes,
     window: Option<Arc<dyn Window>>,
-    creation_error: Option<smithay::reexports::winit::error::RequestError>,
+    creation_error: Option<String>,
     key_count: u32,
     is_x11: bool,
 }
@@ -307,7 +308,7 @@ impl<F: FnMut(NativeWindowEvent)> ApplicationHandler for WindowApp<'_, F> {
         if self.state.window.is_none() {
             match event_loop.create_window(self.state.attributes.clone()) {
                 Ok(window) => self.state.window = Some(Arc::from(window)),
-                Err(err) => self.state.creation_error = Some(err),
+                Err(err) => self.state.creation_error = Some(err.to_string()),
             }
             (self.callback)(NativeWindowEvent::Input(InputEvent::DeviceAdded {
                 device: NativeDevice,
@@ -334,7 +335,7 @@ impl<F: FnMut(NativeWindowEvent)> ApplicationHandler for WindowApp<'_, F> {
             }
             WindowEvent::RedrawRequested => (self.callback)(NativeWindowEvent::Redraw),
             WindowEvent::CloseRequested => (self.callback)(NativeWindowEvent::CloseRequested),
-            WindowEvent::Focused(_) => (self.callback)(NativeWindowEvent::Focus),
+            WindowEvent::Focused(focused) => (self.callback)(NativeWindowEvent::Focus(focused)),
             WindowEvent::KeyboardInput {
                 event,
                 is_synthetic: false,
@@ -465,7 +466,7 @@ impl NativeWindowLoop {
                 },
             );
             if let Some(err) = state.creation_error.take() {
-                return Err(err.into());
+                return Err(anyhow::anyhow!(err));
             }
             if let PumpStatus::Exit(code) = status {
                 anyhow::bail!("host Winit event loop exited before window creation: {code:?}");
@@ -582,11 +583,11 @@ mod tests {
                     panic!("unexpected window event");
                 };
                 delivered.push(match event {
-                    InputEvent::TouchDown { event } => ("down", event.time()),
-                    InputEvent::TouchMotion { event } => ("motion", event.time()),
-                    InputEvent::TouchUp { event } => ("up", event.time()),
-                    InputEvent::TouchFrame { event } => ("frame", event.time()),
-                    InputEvent::TouchCancel { event } => ("cancel", event.time()),
+                    InputEvent::TouchDown { event } => ("down", event.time().micros()),
+                    InputEvent::TouchMotion { event } => ("motion", event.time().micros()),
+                    InputEvent::TouchUp { event } => ("up", event.time().micros()),
+                    InputEvent::TouchFrame { event } => ("frame", event.time().micros()),
+                    InputEvent::TouchCancel { event } => ("cancel", event.time().micros()),
                     _ => panic!("unexpected input event"),
                 });
             },

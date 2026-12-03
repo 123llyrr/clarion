@@ -2,58 +2,128 @@
 use crate::{
     backend,
     desktop::{DesktopAction, DesktopView},
+    power::PowerProfile,
     preferences::{
-        DockFolderPreference, DockPosition, FolderDisplay, FolderLayout, FolderSort, Preferences,
+        DockFolderPreference, DockPosition, FolderDisplay, FolderLayout, FolderSort,
+        LauncherPresentation, Preferences,
     },
     services,
-    view::{ShellView, Surface},
+    view::{ShellView, SpotlightMenuSnapshot, Surface},
     Options,
 };
 use clarion_ipc::{Action as CoreAction, DockEdge, DockTarget, MinimizeEffect};
 use clarion_launcher::catalog::{AppCatalog, AppCategory, DesktopApp};
+use clarion_launcher::files::FileHit;
+use clarion_launcher::usage::{unix_millis, LaunchHistory};
 use gpui::{prelude::*, *};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-mod dock_folders;
-pub(crate) mod panels;
 #[cfg(test)]
 mod dock_folder_tests;
+mod dock_folders;
+pub(crate) mod panels;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Panel {
     Apps,
+    /// The compact launcher palette: scored search, modes and tools over the
+    /// same catalog the fullscreen Launchpad shows.
+    Spotlight,
     Recent,
     Notifications,
     Controls,
+    /// The standalone battery popup opened from the menu-bar indicator.
+    Battery,
     Preferences,
     Screenshot,
     Tray(String),
     Dock(String),
     /// A pinned folder's contents. The root identifies the Dock tile the popup
     /// points at; navigation state lives in `ViewState::folder_navigation`.
-    DockFolder { root: PathBuf },
+    DockFolder {
+        root: PathBuf,
+    },
     /// Configuration for one pinned folder.
-    DockFolderMenu { path: PathBuf },
+    DockFolderMenu {
+        path: PathBuf,
+    },
     /// The applications folded into the Dock's overflow tile, plus the fitted
     /// icon size (a discrete ladder step) the Dock row is drawing so the drawer
     /// tiles match it.
-    DockOverflow { ids: Vec<String>, icon_size: u16 },
+    DockOverflow {
+        ids: Vec<String>,
+        icon_size: u16,
+    },
+    /// The menu dropped from the bar's leading Clarion mark.
+    System,
+    /// The compact "About This Mac" card opened from the system menu.
+    About,
+    /// The desktop's "get info" card, opened as a top-level modal so it can
+    /// rise above application windows like the About card.
+    Info {
+        path: Option<PathBuf>,
+        title: String,
+        rows: Vec<(String, String)>,
+    },
+    /// The native application chooser for one file.
+    OpenWith {
+        path: PathBuf,
+        apps: Vec<OpenWithApp>,
+    },
+}
+
+/// One row of the native "open with" chooser.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpenWithApp {
+    pub name: String,
+    pub desktop_file: PathBuf,
+    pub icon: Option<PathBuf>,
 }
 #[derive(Clone)]
 pub enum Action {
     Panel(Panel),
+    /// Show or fold the tray icons the bar cannot fit.
+    TrayExpand(bool),
+    /// Open the desktop's file menu for one path (a Dock folder entry) on the
+    /// monitor that dispatched the click.
+    DesktopEntryMenu {
+        path: PathBuf,
+        x: f32,
+        y: f32,
+    },
     /// A bar-anchored opener: the panel plus the pointer x inside the bar's
     /// own coordinate space, so its popup drops from the clicked icon instead
     /// of the resting screen edge.
     AnchoredPanel(Panel, f32),
+    /// Fetch an app's window thumbnails before its hover preview opens.
+    PrefetchDockThumbnails(String),
+    /// Open the Dock menu because the pointer rested on an app tile. The
+    /// output travels with the request so a secondary monitor cannot steal
+    /// the popup after the deferred action runs.
+    HoverDock {
+        output: String,
+        id: String,
+    },
+    /// A surface-dispatched action that names the monitor it came from. A
+    /// panel it opens belongs to that monitor even when keyboard focus rests
+    /// on another one (a bar or Dock on a secondary output is still clickable
+    /// without focusing it).
+    OnOutput(String, Box<Action>),
     Close,
     Launch(String),
+    /// Run one reusable `[Desktop Action ...]` entry from a desktop file.
+    RunDesktopEntry {
+        app: String,
+        action: String,
+    },
     Focus(u64),
     Minimize(u64),
     CloseWindow(u64),
+    /// End every process of one application, from its Dock click menu.
+    KillApp(String),
     PinApp(String),
     /// The new order of the pinned Dock applications.
     DockOrder(Vec<String>),
@@ -71,7 +141,28 @@ pub enum Action {
     SetFolderDescending(PathBuf, bool),
     /// Hold open (or release) one extra folder slot for an external drop.
     FolderDropPreview(bool),
-    OpenPathsWithApp { app_id: String, paths: Vec<PathBuf> },
+    OpenPathsWithApp {
+        app_id: String,
+        paths: Vec<PathBuf>,
+    },
+    /// Reopen one path the application itself opened before. The recent list
+    /// already proves the pairing, so it skips the drop-time MIME gate.
+    OpenRecentPath {
+        app_id: String,
+        path: PathBuf,
+    },
+    /// Open a web URL through the desktop handler (the `/web` page).
+    OpenUrl(String),
+    /// Start (or replace) the palette's built-in file search.
+    SearchFiles(String),
+    /// Gather the wallpaper library for the gallery.
+    ScanWallpapers,
+    /// Apply one gallery wallpaper to every output.
+    ApplyWallpaper(PathBuf),
+    /// Open the directory that contains a palette file row.
+    RevealFile(PathBuf),
+    /// Show one file in the desktop's quick previewer (Nautilus/Sushi).
+    PreviewFile(PathBuf),
     Core(CoreAction),
     Service(services::Command),
     Backend(backend::Command),
@@ -85,20 +176,104 @@ pub enum Action {
     SurfaceOpacity(f64),
     FrostStrength(f64),
     BarHeight(f64),
+    /// Draw the wallpaper-tinted scrim behind the menu bar.
+    BarBackground(bool),
     DockPosition(DockPosition),
     AutoHide(bool),
     Magnification(bool),
     ShowRecentApplications(bool),
+    /// Show window thumbnails in a running app's Dock hover preview. Off
+    /// switches that preview to the text window list with the action rows.
+    DockHoverThumbnails(bool),
+    LauncherPresentation(LauncherPresentation),
+    /// Open the launcher in whichever presentation the preferences select.
+    Launcher,
+    /// Open one launcher tile's application menu as a surface over the
+    /// launcher. The launcher stays open underneath.
+    OpenMenu {
+        id: String,
+        anchor: (i32, i32),
+    },
+    /// Fold the launcher's application menu away and hand the keyboard back to
+    /// the launcher it belongs to.
+    CloseMenu,
+    /// Open the palette's `Ctrl+B` card on its own frosted surface. The
+    /// snapshot carries the sheet's live selection, draft and mode.
+    OpenSpotlightMenu(SpotlightMenuSnapshot),
+    /// Fold the palette's action card away and hand the keyboard back.
+    CloseSpotlightMenu,
+    /// Run one row of the palette's action card on the sheet that owns it. The
+    /// card's own surface cannot mutate the sheet's palette, so it forwards.
+    SpotlightAction(usize),
+    /// Walk the palette's action card. The card lives on a second surface, so
+    /// whichever window holds the keyboard forwards the step to it.
+    SpotlightMenuStep(bool),
+    /// Run the highlighted row of the palette's action card, wherever the
+    /// keyboard focus sits.
+    SpotlightMenuActivate,
+    /// Submit the password typed into the polkit dialog. The host attaches the
+    /// current cookie so a stale surface cannot answer a new request.
+    AuthSubmit(String),
+    /// Dismiss and cancel the current polkit request.
+    AuthCancel,
     MagnificationScale(f64),
     AnimateOpeningApplications(bool),
     ReduceMotion(bool),
+    /// Toggle the compositor's Stage Manager presentation.
+    ToggleStageManager,
     Screenshot(u8),
     Settings,
-    DockHover(bool),
+    /// Open the settings application on its Dock page.
+    DockSettings,
+    /// Run one palette command row, addressed by its stable id. The session
+    /// lives in the popup view, so the click routes back through the host.
+    PaletteCommand(String),
+    /// Run one row of the `/actions` catalog by its stable id.
+    RunCatalog(String),
+    /// The pointer entered or left one output's Dock surface.
+    DockHover {
+        output: String,
+        hovered: bool,
+    },
+    /// The pointer of a hover-managed Dock preview is on (or off) its tile.
+    DockPreviewTile(bool),
     DockEdgeHover(bool),
     DoNotDisturb(bool),
+    /// Cycle the workspace tiling mode between scrolling and dwindle.
+    ToggleTilingMode,
     PickWallpaper,
+    /// Switch the machine's ACPI/daemon power profile. The battery popup
+    /// keeps its active mark in sync optimistically, then the worker confirms.
+    PowerProfile(PowerProfile),
+    /// Adjust the battery's charge ceiling, in percent. The popup only offers
+    /// it when the platform exposes a writable end-threshold attribute.
+    BatteryChargeLimit(u8),
+    /// Lock, suspend or power the session off. The worker owns the bus
+    /// round-trip so a slow logind/systemd never blocks the UI.
+    System(SystemAction),
 }
+
+/// The session power actions the launcher's action catalog offers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SystemAction {
+    Lock,
+    Logout,
+    Suspend,
+    Reboot,
+    Shutdown,
+}
+impl Action {
+    /// Tag a panel opener with the monitor whose surface dispatched it, so a
+    /// click on a secondary bar or Dock still drops its popup on that monitor
+    /// instead of following keyboard focus.
+    pub fn on_output(output: impl Into<String>, action: Action) -> Self {
+        Action::OnOutput(output.into(), Box::new(action))
+    }
+}
+/// The status items the bar shows before it folds the rest behind the
+/// overflow arrow.
+pub(crate) const TRAY_BAR_SLOTS: usize = 6;
+
 #[derive(Clone)]
 pub struct DockApp {
     pub id: String,
@@ -130,10 +305,42 @@ pub struct ViewState {
     pub prefs: Preferences,
     pub desktop: backend::DesktopSnapshot,
     pub system: backend::SystemSnapshot,
+    /// The tiling mode shown by the control center's layout button.
+    pub tiling_mode: clarion_ipc::TilingMode,
+    /// Whether Stage Manager was toggled on from the control center.
+    pub stage_manager: bool,
+    /// The power profile the worker is still confirming, if any. The battery
+    /// popup paints its spinner from this until the read-back settles it.
+    pub power_profile_pending: Option<PowerProfile>,
+    /// The battery's charge ceiling, 0–1, or `None` when the platform exposes
+    /// no writable end-threshold attribute.
+    pub battery_charge_limit: Option<f64>,
     pub catalog: Arc<AppCatalog>,
-    pub notifications: Vec<services::Notification>,
-    pub tray: Vec<services::TrayItem>,
-    pub history: Vec<services::HistoryEntry>,
+    /// Launch counts used by the palette's usage-aware ordering.
+    pub launch_history: Arc<LaunchHistory>,
+    /// The user's home directory, used to shorten palette file paths to `~`.
+    pub home: PathBuf,
+    /// The session user's name, shown by the system menu's log-out row.
+    pub user_name: String,
+    /// Built-in file search results, newest generation only.
+    pub file_hits: Arc<Vec<FileHit>>,
+    pub file_query: String,
+    pub file_searching: bool,
+    pub file_search_error: Option<String>,
+    /// Wallpapers scanned from the user's picture folders.
+    pub wallpapers: Arc<Vec<crate::wallpapers::WallpaperEntry>>,
+    pub wallpaper_scanning: bool,
+    pub current_wallpaper: Option<PathBuf>,
+    /// The colour of the wallpaper strip behind the bar, sampled so the scrim
+    /// borrows the desktop instead of fighting it.
+    pub bar_band: Option<crate::wallpapers::BarBand>,
+    /// Shared with the host, so a snapshot clone never copies clipboard
+    /// thumbnails or tray icon bytes.
+    pub notifications: Arc<Vec<services::Notification>>,
+    pub tray: Arc<Vec<services::TrayItem>>,
+    /// Whether the bar shows every tray icon instead of folding the tail.
+    pub tray_expanded: bool,
+    pub history: Arc<Vec<services::HistoryEntry>>,
     pub clipboard_available: bool,
     pub clipboard_paused: bool,
     pub tray_menu: Vec<services::MenuItem>,
@@ -145,6 +352,9 @@ pub struct ViewState {
     pub collapsing_menus: Vec<i32>,
     pub error: Option<String>,
     pub panel: Option<Panel>,
+    /// The output whose bar or Dock opened the current panel. The fullscreen
+    /// launcher hides only this output's Dock; other monitors keep theirs.
+    pub panel_output: Option<String>,
     pub dnd: bool,
     pub dock_revealed: bool,
     pub launches: HashMap<String, Instant>,
@@ -160,14 +370,39 @@ pub struct ViewState {
     pub anchored: Option<f32>,
     /// The popup surface is being kept alive for its closing fade.
     pub panel_exit: bool,
-    dock_apps: Vec<DockApp>,
+    /// The palette's `Ctrl+B` card is up on its own surface.
+    pub spotlight_menu_open: bool,
+    /// The polkit authentication dialog, if one is waiting for the user.
+    pub auth: Option<services::AuthView>,
+    /// Window previews keyed by Clarion window id. The map is shared so a
+    /// snapshot clone never copies decoded images.
+    pub thumbnails: Arc<HashMap<u64, Arc<RenderImage>>>,
+    /// The capture protocols are missing or unavailable; cards show their
+    /// app-icon fallback instead of a spinner.
+    pub thumbnails_unavailable: bool,
+    /// The open Dock menu was opened by hover, so the panel closes when the
+    /// pointer leaves both the tile and the popup.
+    pub dock_hover_popup: bool,
+    /// The pointer is still over the Dock tile whose hover preview is open.
+    /// The popup overlay owns the pointer, so the Dock paints its magnifier
+    /// from this shared flag and lets the icon shrink as soon as it is false.
+    pub dock_hover_tile: bool,
+    /// Recently opened documents and projects the click menu offers for its
+    /// application, newest first. Empty for every other panel.
+    pub dock_recents: Arc<Vec<crate::recent_documents::RecentDocument>>,
+    dock_apps: Arc<Vec<DockApp>>,
 }
 impl ViewState {
     pub fn dark(&self) -> bool {
         self.prefs.theme != "light"
     }
     pub fn dock_apps(&self) -> Vec<DockApp> {
-        self.dock_apps.clone()
+        self.dock_apps.as_ref().clone()
+    }
+    /// Borrow the app row for the Dock's per-frame layout. The hot path must
+    /// not clone every app, window and icon path twice per frame.
+    pub fn dock_apps_ref(&self) -> &[DockApp] {
+        self.dock_apps.as_slice()
     }
 }
 struct OutputViews {
@@ -184,12 +419,45 @@ pub struct Host {
     pub prefs: Preferences,
     pub desktop: backend::DesktopSnapshot,
     pub system: backend::SystemSnapshot,
+    /// The tiling mode the control center button last asked for. The compositor
+    /// has no readable state for it, so the shell keeps the optimistic toggle.
+    pub tiling_mode: clarion_ipc::TilingMode,
+
+    /// The profile the user just picked, kept until the worker reads the
+    /// platform back. Stale heartbeat snapshots cannot undo it meanwhile.
+    power_profile_pending: Option<PowerProfile>,
+    /// Highest power-profile stamp accepted. Polls that began before a switch
+    /// stay below it, so they cannot repaint the old mode after the read-back.
+    power_profile_epoch: u64,
+    /// The battery's charge ceiling, owned by the dedicated event so the
+    /// heartbeat cannot undo a slider write with a stale sample.
+    battery_charge_limit: Option<f64>,
+    /// Highest charge-limit stamp accepted, same rule as the profile epoch.
+    battery_charge_epoch: u64,
     pub catalog: Arc<AppCatalog>,
-    pub notifications: Vec<services::Notification>,
-    pub tray: Vec<services::TrayItem>,
-    pub history: Vec<services::HistoryEntry>,
+    pub launch_history: Arc<LaunchHistory>,
+    pub file_hits: Arc<Vec<FileHit>>,
+    pub file_query: String,
+    pub file_searching: bool,
+    pub file_search_error: Option<String>,
+    pub wallpapers: Arc<Vec<crate::wallpapers::WallpaperEntry>>,
+    pub wallpaper_scanning: bool,
+    pub current_wallpaper: Option<PathBuf>,
+    /// The colour of the wallpaper strip behind the bar, sampled so the scrim
+    /// borrows the desktop instead of fighting it.
+    pub bar_band: Option<crate::wallpapers::BarBand>,
+    /// Newest bar-band sampling request; older decodes are discarded.
+    bar_band_generation: u64,
+    /// Streamed wallpaper batches waiting for their predecessors, so the
+    /// gallery fills in walk order even when decodes finish out of order.
+    wallpaper_batches: crate::wallpapers::Batches,
+    pub notifications: Arc<Vec<services::Notification>>,
+    pub tray: Arc<Vec<services::TrayItem>>,
+    pub history: Arc<Vec<services::HistoryEntry>>,
     pub clipboard_available: bool,
     pub clipboard_paused: bool,
+    /// Whether the bar shows every tray icon instead of folding the tail.
+    pub tray_expanded: bool,
     pub tray_menu: Vec<services::MenuItem>,
     /// The tray submenu ids the user expanded in the current popup. Submenus
     /// open collapsed; the state dies with the popup.
@@ -202,6 +470,9 @@ pub struct Host {
     /// release timer, and an older timer never erases a newer banner.
     pub error_generation: u64,
     pub panel: Option<Panel>,
+    /// The output that owns the open panel, so per-output chrome such as the
+    /// Dock can hide only where the launcher actually covers the screen.
+    pub panel_output: Option<String>,
     /// Bar-space x of the last anchored bar click; mirrored into snapshots so
     /// `placement` can drop its popup from the clicked icon.
     pub(crate) anchored: Option<f32>,
@@ -216,12 +487,49 @@ pub struct Host {
     pub folder_drop_preview: bool,
     pub revision: u64,
     backend: backend::Backend,
+    /// Newest file-search generation; a late worker result is dropped.
+    file_search_generation: u64,
     service: services::ServiceHandle,
     desktop_actions: async_channel::Sender<DesktopAction>,
     local_preferences: bool,
     environment: HashMap<String, String>,
     outputs: BTreeMap<String, OutputViews>,
     popup: Option<WindowHandle<ShellView>>,
+    /// The application menu surface floating over the launcher. It is kept
+    /// apart from `popup` so the launcher (and its draft) stays open underneath.
+    pub(crate) menu: Option<WindowHandle<ShellView>>,
+    /// A menu surface is being created right now. Mapping it takes the keyboard,
+    /// and the launcher's deactivation must not read that as a click elsewhere
+    /// before `menu` itself lands.
+    pub(crate) menu_opening: bool,
+    /// The palette's `Ctrl+B` card, likewise a surface over the sheet so the
+    /// compositor can frost it.
+    pub(crate) spotlight_menu: Option<WindowHandle<ShellView>>,
+    pub(crate) spotlight_menu_opening: bool,
+    /// The polkit dialog is its own exclusive overlay, so a pending launcher
+    /// or settings panel is not discarded by `Host::open`.
+    pub(crate) auth: Option<services::AuthView>,
+    pub(crate) auth_window: Option<WindowHandle<ShellView>>,
+    thumbnails: Arc<HashMap<u64, Arc<RenderImage>>>,
+    thumbnail_service: crate::thumbnails::ThumbnailService,
+    thumbnail_generation: u64,
+    thumbnail_targets: Vec<u64>,
+    /// The current target set refreshes continuously; one-shot sets only warm
+    /// the cache for windows that are not being previewed.
+    thumbnail_live: bool,
+    thumbnails_unavailable: bool,
+    dock_hover_popup: bool,
+    /// Whether the pointer still rests on the tile whose preview is open.
+    dock_hover_tile: bool,
+    /// Recents offered by the open Dock click menu; loaded when it opens.
+    dock_recents: Arc<Vec<crate::recent_documents::RecentDocument>>,
+    /// The window that held the keyboard before the modal dialog appeared.
+    auth_return: Option<WindowHandle<ShellView>>,
+    /// The monitor whose surface dispatched the action currently being
+    /// applied. A bar or Dock click can land on a monitor that does not hold
+    /// keyboard focus; its popup still belongs to that monitor, not to the
+    /// focused one.
+    dispatch_output: Option<String>,
     /// The platform window kept alive while a closing popup rides its fade
     /// out; superseded fades are cut short.
     exiting: Option<WindowHandle<ShellView>>,
@@ -241,14 +549,25 @@ pub struct Host {
     folder_navigation: Option<FolderNavigation>,
     folder_scan_generation: HashMap<PathBuf, u64>,
     dock_hover: bool,
+    /// The built Dock row, shared until a Dock-relevant update invalidates it.
+    /// The one-second system heartbeat keeps it; window/prefs/service changes
+    /// rebuild it once and every snapshot shares the same allocation.
+    dock_apps_cache: std::cell::RefCell<Option<(u64, Arc<Vec<DockApp>>)>>,
+    /// Outputs whose Dock surface currently owns the pointer.
+    dock_hover_outputs: HashSet<String>,
     dock_edge_hover: bool,
     idle_since: Instant,
+    /// The previous heartbeat tick. A long gap means the event loop was
+    /// suspended (system sleep or a stopped session), so the first tick after
+    /// resuming repaints every surface once.
+    last_tick: Instant,
 }
 
 pub fn run(options: Options) -> anyhow::Result<()> {
     let preview = options.preview || options.demo;
     let environment: HashMap<String, String> = std::env::vars().collect();
     let prefs = Preferences::load(&environment, preview)?;
+    crate::icons::set_dark(prefs.surface_appearance().dark);
     let (backend, events) = backend::Backend::start(backend::Options {
         environment: environment.clone(),
         preview,
@@ -256,6 +575,8 @@ pub fn run(options: Options) -> anyhow::Result<()> {
     })?;
     let (service_tx, service_rx) = async_channel::bounded(128);
     let service = services::start(service_tx, preview);
+    let (thumbnail_tx, thumbnail_rx) = async_channel::bounded(64);
+    let thumbnail_service = crate::thumbnails::start(thumbnail_tx, preview);
     let (desktop_actions, desktop_events) = async_channel::bounded(32);
     let auto_hidden = prefs.dock_auto_hide;
     Application::new()
@@ -264,14 +585,33 @@ pub fn run(options: Options) -> anyhow::Result<()> {
             crate::input::TextInput::bind_keys(cx);
             DesktopView::bind_keys(cx);
             crate::view::bind_keys(cx);
+            let startup_wallpaper = crate::wallpapers::current_wallpaper(&environment);
+            let launch_history = Arc::new(LaunchHistory::load(&environment));
             let host = cx.new(|_| Host {
                 prefs,
                 desktop: Default::default(),
                 system: Default::default(),
+                tiling_mode: clarion_ipc::TilingMode::Scrolling,
+                power_profile_pending: None,
+                power_profile_epoch: 0,
+                battery_charge_limit: None,
+                battery_charge_epoch: 0,
                 catalog: Arc::new(AppCatalog::default()),
-                notifications: vec![],
-                tray: vec![],
-                history: vec![],
+                launch_history,
+                file_hits: Arc::default(),
+                file_query: String::new(),
+                file_searching: false,
+                file_search_error: None,
+                wallpapers: Arc::default(),
+                wallpaper_scanning: false,
+                current_wallpaper: None,
+                bar_band: None,
+                bar_band_generation: 0,
+                wallpaper_batches: Default::default(),
+                notifications: Arc::new(vec![]),
+                tray: Arc::new(vec![]),
+                tray_expanded: false,
+                history: Arc::new(vec![]),
                 clipboard_available: false,
                 clipboard_paused: false,
                 tray_menu: vec![],
@@ -280,6 +620,7 @@ pub fn run(options: Options) -> anyhow::Result<()> {
                 error: None,
                 error_generation: 0,
                 panel: None,
+                panel_output: None,
                 anchored: None,
                 panel_exit: false,
                 preview,
@@ -288,12 +629,30 @@ pub fn run(options: Options) -> anyhow::Result<()> {
                 folder_drop_preview: false,
                 revision: 0,
                 backend,
+                file_search_generation: 0,
                 service,
                 desktop_actions,
                 local_preferences: false,
                 environment,
                 outputs: BTreeMap::new(),
                 popup: None,
+                menu: None,
+                menu_opening: false,
+                spotlight_menu: None,
+                spotlight_menu_opening: false,
+                auth: None,
+                auth_window: None,
+                thumbnails: Arc::new(HashMap::new()),
+                thumbnail_service,
+                thumbnail_generation: 0,
+                thumbnail_targets: Vec::new(),
+                thumbnail_live: false,
+                thumbnails_unavailable: false,
+                dock_hover_popup: false,
+                dock_hover_tile: false,
+                dock_recents: Arc::new(Vec::new()),
+                auth_return: None,
+                dispatch_output: None,
                 exiting: None,
                 exit_generation: 0,
                 toast: None,
@@ -310,8 +669,15 @@ pub fn run(options: Options) -> anyhow::Result<()> {
                 folder_navigation: None,
                 folder_scan_generation: HashMap::new(),
                 dock_hover: false,
+                dock_apps_cache: Default::default(),
+                dock_hover_outputs: HashSet::new(),
                 dock_edge_hover: false,
                 idle_since: Instant::now(),
+                last_tick: Instant::now(),
+            });
+            host.update(cx, |host, cx| {
+                host.current_wallpaper = startup_wallpaper.clone();
+                host.refresh_bar_band(startup_wallpaper, cx);
             });
             let retained = host.clone();
             cx.spawn(async move |cx| {
@@ -330,6 +696,18 @@ pub fn run(options: Options) -> anyhow::Result<()> {
                 while let Ok(event) = service_rx.recv().await {
                     if retained
                         .update(cx, |host, cx| host.service_event(event, cx))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .detach();
+            let retained = host.clone();
+            cx.spawn(async move |cx| {
+                while let Ok(event) = thumbnail_rx.recv().await {
+                    if retained
+                        .update(cx, |host, cx| host.thumbnail_event(event, cx))
                         .is_err()
                     {
                         break;
@@ -369,11 +747,7 @@ struct ShellLifetime(#[allow(dead_code)] Entity<Host>);
 impl Global for ShellLifetime {}
 
 /// Record the labels of the expanded submenu parents whose id is listed.
-fn collect_expanded_labels(
-    items: &[services::MenuItem],
-    expanded: &[i32],
-    out: &mut Vec<String>,
-) {
+fn collect_expanded_labels(items: &[services::MenuItem], expanded: &[i32], out: &mut Vec<String>) {
     for item in items {
         if item.visible
             && !item.children.is_empty()
@@ -409,14 +783,40 @@ fn collect_label_parents(items: &[services::MenuItem], labels: &[String], out: &
 }
 
 impl Host {
-    fn snapshot(&self) -> ViewState {
+    pub(crate) fn snapshot(&self) -> ViewState {
         ViewState {
             prefs: self.prefs.clone(),
             desktop: self.desktop.clone(),
             system: self.system.clone(),
+            tiling_mode: self.tiling_mode,
+            stage_manager: self.desktop.stage_manager,
+            power_profile_pending: self.power_profile_pending,
+            battery_charge_limit: self.battery_charge_limit,
             catalog: self.catalog.clone(),
+            launch_history: self.launch_history.clone(),
+            home: self
+                .environment
+                .get("HOME")
+                .map(PathBuf::from)
+                .unwrap_or_default(),
+            user_name: self
+                .environment
+                .get("USER")
+                .or_else(|| self.environment.get("LOGNAME"))
+                .filter(|name| !name.is_empty())
+                .cloned()
+                .unwrap_or_else(|| "当前用户".into()),
+            file_hits: self.file_hits.clone(),
+            file_query: self.file_query.clone(),
+            file_searching: self.file_searching,
+            file_search_error: self.file_search_error.clone(),
+            wallpapers: self.wallpapers.clone(),
+            wallpaper_scanning: self.wallpaper_scanning,
+            current_wallpaper: self.current_wallpaper.clone(),
+            bar_band: self.bar_band,
             notifications: self.notifications.clone(),
             tray: self.tray.clone(),
+            tray_expanded: self.tray_expanded,
             history: self.history.clone(),
             clipboard_available: self.clipboard_available,
             clipboard_paused: self.clipboard_paused,
@@ -425,6 +825,7 @@ impl Host {
             collapsing_menus: self.collapsing_menus.clone(),
             error: self.error.clone(),
             panel: self.panel.clone(),
+            panel_output: self.panel_output.clone(),
             dnd: self.dnd,
             dock_revealed: !self.auto_hidden,
             launches: self.launches.clone(),
@@ -435,15 +836,278 @@ impl Host {
             folder_errors: self.dock_folder_errors.clone(),
             anchored: self.anchored,
             panel_exit: self.panel_exit,
-            dock_apps: self.dock_apps(),
+            spotlight_menu_open: self.spotlight_menu.is_some(),
+            auth: self.auth.clone(),
+            thumbnails: self.thumbnails.clone(),
+            thumbnails_unavailable: self.thumbnails_unavailable,
+            dock_hover_popup: self.dock_hover_popup,
+            dock_hover_tile: self.dock_hover_tile,
+            dock_recents: self.dock_recents.clone(),
+            dock_apps: self.dock_apps_arc(),
         }
     }
+    /// Point the capture service at the windows the Dock can show. While a
+    /// hover preview is open the set refreshes continuously; otherwise the
+    /// same command runs once for every live window, so opening a preview
+    /// finds its frames already decoded. Minimized windows are excluded: their
+    /// card deliberately shows the app icon instead.
+    fn sync_dock_thumbnails(&mut self, cx: &mut Context<Self>) {
+        if self.panel_exit {
+            // A closing preview keeps its frames until the fade ends.
+            return;
+        }
+        let (ids, live) = match &self.panel {
+            Some(Panel::Dock(id)) if self.dock_hover_popup && self.prefs.dock_hover_thumbnails => {
+                (self.dock_thumbnail_ids(id), true)
+            }
+            _ => (self.live_dock_window_ids(), false),
+        };
+        self.set_thumbnail_targets(ids, live, false, cx);
+    }
+
+    /// Every non-minimized window the Dock can preview, across applications.
+    /// This is the set the warm cache follows, independent of the app whose
+    /// preview happens to be open.
+    fn live_dock_window_ids(&self) -> Vec<u64> {
+        self.dock_apps()
+            .iter()
+            .flat_map(|app| app.windows.iter())
+            .filter(|window| !window.is_minimized)
+            .map(|window| window.id)
+            .collect()
+    }
+
+    /// The visible cards of one app, in card order. Minimized windows are
+    /// omitted because their preview is the icon placeholder.
+    fn dock_thumbnail_ids(&self, id: &str) -> Vec<u64> {
+        let apps = self.dock_apps();
+        apps.iter()
+            .find(|app| app.id == id)
+            .map(|app| {
+                app.windows
+                    .iter()
+                    .take(crate::app::panels::DOCK_MENU_MAX_CARDS)
+                    .filter(|window| !window.is_minimized)
+                    .map(|window| window.id)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Refresh the hovered app's frames before its preview opens.
+    fn prefetch_dock_thumbnails(&mut self, id: String, cx: &mut Context<Self>) {
+        if self.panel.is_some() {
+            return;
+        }
+        let ids = self.dock_thumbnail_ids(&id);
+        if ids.is_empty() {
+            return;
+        }
+        // Force one refresh even when the app's cards were already warmed; the
+        // popup opens a few hundred milliseconds later and should not show a
+        // stale frame from the background cache.
+        self.set_thumbnail_targets(ids, false, true, cx);
+    }
+
+    fn set_thumbnail_targets(
+        &mut self,
+        ids: Vec<u64>,
+        live: bool,
+        force: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !force && ids == self.thumbnail_targets && live == self.thumbnail_live {
+            return;
+        }
+        self.thumbnail_targets = ids.clone();
+        self.thumbnail_live = live;
+        self.thumbnail_generation = self.thumbnail_generation.wrapping_add(1);
+        // Keep frames for every live window, not only the app whose menu is
+        // open: that is what makes the next hover instantaneous. A closed
+        // window's frame leaves with the heartbeat window list.
+        let live_ids: std::collections::HashSet<u64> =
+            self.live_dock_window_ids().into_iter().collect();
+        let stale: Vec<u64> = self
+            .thumbnails
+            .keys()
+            .copied()
+            .filter(|id| !live_ids.contains(id))
+            .collect();
+        for id in stale {
+            if let Some(image) = Arc::make_mut(&mut self.thumbnails).remove(&id) {
+                cx.drop_image(image, None);
+            }
+        }
+        self.thumbnail_service
+            .set_targets(self.thumbnail_generation, ids, live);
+    }
+
+    fn clear_thumbnail_targets(&mut self, cx: &mut Context<Self>) {
+        self.set_thumbnail_targets(Vec::new(), false, false, cx);
+    }
+
+    /// Drop every decoded preview and its GPU atlas tile. Only window loss or
+    /// an unrecoverable capture error clears the warm cache.
+    fn clear_thumbnail_images(&mut self, cx: &mut Context<Self>) {
+        let images: Vec<Arc<RenderImage>> = Arc::make_mut(&mut self.thumbnails)
+            .drain()
+            .map(|(_, image)| image)
+            .collect();
+        for image in images {
+            cx.drop_image(image, None);
+        }
+    }
+
+    /// Repaint only the open popup when a preview arrives. The bar, Dock and
+    /// desktop do not depend on thumbnail pixels, so they keep their layout.
+    fn refresh_popup(&mut self, cx: &mut Context<Self>) {
+        let Some(popup) = self.popup else {
+            return;
+        };
+        let state = Arc::new(self.snapshot());
+        let _ = popup.update(cx, |view, _, cx| {
+            view.state = state;
+            cx.notify();
+        });
+    }
+
+    pub(crate) fn thumbnail_event(
+        &mut self,
+        event: crate::thumbnails::Event,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            crate::thumbnails::Event::Frame {
+                generation,
+                id,
+                frame,
+            } => {
+                if generation != self.thumbnail_generation || !self.thumbnail_targets.contains(&id)
+                {
+                    return;
+                }
+                // The capture service already downscaled the frame into
+                // GPUI's BGRA layout, so this only wraps it: no PNG decoding
+                // on the UI thread and no blank frame while an asset task
+                // catches up.
+                let Some(buffer) = image::ImageBuffer::<image::Rgba<u8>, Vec<u8>>::from_raw(
+                    frame.width,
+                    frame.height,
+                    frame.bgra,
+                ) else {
+                    return;
+                };
+                let render = Arc::new(RenderImage::new(vec![image::Frame::new(buffer)]));
+                if let Some(old) = Arc::make_mut(&mut self.thumbnails).insert(id, render) {
+                    cx.drop_image(old, None);
+                }
+                self.refresh_popup(cx);
+            }
+            crate::thumbnails::Event::Closed { id } => {
+                if let Some(image) = Arc::make_mut(&mut self.thumbnails).remove(&id) {
+                    cx.drop_image(image, None);
+                    self.refresh_popup(cx);
+                }
+            }
+            crate::thumbnails::Event::Unavailable { reason } => {
+                self.thumbnails_unavailable = true;
+                eprintln!("window thumbnails unavailable: {reason}");
+                self.refresh_popup(cx);
+            }
+        }
+    }
+
+    /// A Dock folder popup covers the whole output, so anything the menu opens
+    /// (an app, the portal chooser, a preview window) must first get the
+    /// surface out of the way; otherwise the new window is behind it.
+    fn close_folder_overlay(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.panel, Some(Panel::DockFolder { .. })) {
+            self.close(cx);
+        }
+    }
+
     fn desktop_action(&mut self, action: DesktopAction, cx: &mut Context<Self>) {
         match action {
             DesktopAction::Open(path) => {
                 let _ = self.backend.send(backend::Command::OpenPath(path));
+                self.close_folder_overlay(cx);
+            }
+            DesktopAction::OpenWith(path) => {
+                self.close_folder_overlay(cx);
+                // The flyout already lists applications that claim the file's
+                // type. "Other applications" therefore opens the full chooser:
+                // every installed entry, narrowed by the search field.
+                let apps = crate::mime::installed_apps(&self.catalog);
+                if apps.is_empty() {
+                    let _ = self.backend.send(backend::Command::OpenPath(path));
+                } else {
+                    self.open(Panel::OpenWith { path, apps }, cx);
+                }
+            }
+            DesktopAction::LaunchWith { desktop_file, path } => {
+                let _ = self.backend.send(backend::Command::LaunchDesktopWithPaths(
+                    desktop_file,
+                    vec![path],
+                ));
+                self.close_folder_overlay(cx);
+            }
+            DesktopAction::Preview(path) => {
+                let _ = self.backend.send(backend::Command::PreviewFile(path));
+                self.close_folder_overlay(cx);
             }
             DesktopAction::Settings => self.handle(Action::Settings, cx),
+            DesktopAction::Trash(path) => {
+                let parent = path.parent().map(std::path::Path::to_path_buf);
+                let _ = self.backend.send(backend::Command::Trash(path));
+                if let Some(parent) = parent {
+                    // The folder snapshot is rebuilt from disk; wait for GIO to
+                    // finish moving the file so the entry actually disappears.
+                    cx.spawn(async move |host, cx| {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(350))
+                            .await;
+                        let _ = host.update(cx, |host, cx| host.request_folder_scan(parent, cx));
+                    })
+                    .detach();
+                }
+            }
+            DesktopAction::RefreshFolder(path) => {
+                // The Dock folder popup has its own scan. Give the desktop
+                // worker enough time to finish the copy or move first.
+                cx.spawn(async move |host, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(350))
+                        .await;
+                    let _ = host.update(cx, |host, cx| host.request_folder_scan(path, cx));
+                })
+                .detach();
+            }
+            DesktopAction::Reveal(path) => {
+                let target = if path.is_dir() {
+                    path
+                } else {
+                    path.parent().unwrap_or(&path).to_path_buf()
+                };
+                let _ = self.backend.send(backend::Command::OpenPath(target));
+                self.close_folder_overlay(cx);
+            }
+            DesktopAction::Info {
+                output,
+                path,
+                title,
+                rows,
+            } => {
+                if self.outputs.contains_key(&output) {
+                    self.dispatch_output = Some(output);
+                }
+                self.open(Panel::Info { path, title, rows }, cx);
+            }
+            DesktopAction::Notify { body } => {
+                let _ = self.backend.send(backend::Command::Notify {
+                    summary: "Clarion 桌面".into(),
+                    body,
+                });
+            }
             DesktopAction::Wallpaper(Some(path)) => {
                 for output in self.outputs.values() {
                     if let Some(desktop) = output.desktop {
@@ -478,14 +1142,27 @@ impl Host {
             }
         }
     }
-    fn backend_event(&mut self, event: backend::Event, cx: &mut Context<Self>) {
+    pub(crate) fn backend_event(&mut self, event: backend::Event, cx: &mut Context<Self>) {
+        // The one-second system heartbeat changes the clock, battery and
+        // network, none of which the Dock paints. Only the trash state is
+        // Dock-relevant; leave the Dock's frame alone for the rest.
+        let mut dock_dirty = true;
         match event {
             backend::Event::Desktop(snapshot) => {
-                if snapshot.generation != self.desktop.generation
-                    && matches!(self.panel, Some(Panel::Dock(_)))
-                {
-                    self.close(cx);
-                }
+                let old_dock_windows = match &self.panel {
+                    Some(Panel::Dock(id)) => {
+                        self.dock_apps()
+                            .iter()
+                            .find(|app| &app.id == id)
+                            .map(|app| {
+                                app.windows
+                                    .iter()
+                                    .map(|window| (window.id, window.is_minimized))
+                                    .collect::<Vec<_>>()
+                            })
+                    }
+                    _ => None,
+                };
                 if !snapshot.connected {
                     self.last_target.clear();
                 }
@@ -506,18 +1183,95 @@ impl Host {
                     self.idle_since = Instant::now();
                 }
                 self.desktop = snapshot;
+                // A preview for a window that just vanished must not survive
+                // into the next session.
+                let stale: Vec<u64> = self
+                    .thumbnails
+                    .keys()
+                    .copied()
+                    .filter(|id| !self.desktop.windows.iter().any(|window| window.id == *id))
+                    .collect();
+                for id in stale {
+                    if let Some(image) = Arc::make_mut(&mut self.thumbnails).remove(&id) {
+                        cx.drop_image(image, None);
+                    }
+                }
+                self.sync_dock_thumbnails(cx);
+                // Focus and title changes are harmless, but a change in the
+                // app's window set would leave the fixed-size popup with a
+                // stale card row. Close only in that case.
+                if let Some(old) = old_dock_windows {
+                    let new = self.panel.as_ref().and_then(|panel| match panel {
+                        Panel::Dock(id) => {
+                            self.dock_apps()
+                                .iter()
+                                .find(|app| &app.id == id)
+                                .map(|app| {
+                                    app.windows
+                                        .iter()
+                                        .map(|window| (window.id, window.is_minimized))
+                                        .collect::<Vec<_>>()
+                                })
+                        }
+                        _ => None,
+                    });
+                    if Some(old) != new {
+                        self.close(cx);
+                    }
+                }
                 self.reconcile_outputs(cx);
                 self.place_preferences();
                 self.targets();
             }
             backend::Event::System(mut snapshot) => {
+                let trash_changed = snapshot.trash_full != self.system.trash_full;
+                dock_dirty = trash_changed;
                 if !self.prefs.clock_show_seconds {
                     snapshot.clock.truncate(5);
+                }
+                // Power profiles have their own event. The one-second
+                // heartbeat can carry a snapshot cached before a switch, so it
+                // must never be allowed to paint the old mode back.
+                if !self.system.power_profiles.is_empty() || self.system.power_profile.is_some() {
+                    snapshot.power_profile = self.system.power_profile;
+                    snapshot.power_profiles = self.system.power_profiles.clone();
                 }
                 if snapshot == self.system {
                     return;
                 }
                 self.system = snapshot;
+            }
+            backend::Event::PowerProfile {
+                profile,
+                profiles,
+                settled,
+                epoch,
+            } => {
+                if epoch < self.power_profile_epoch {
+                    // A poll that started before the latest switch finished.
+                    return;
+                }
+                // While a switch is in flight, ignore a poll that still sees
+                // the old profile. The explicit read-back (`settled`) always
+                // wins, including when the switch failed.
+                let waiting = self.power_profile_pending;
+                if settled || waiting.is_none() || waiting == profile {
+                    self.power_profile_epoch = epoch;
+                    self.system.power_profile = profile;
+                    self.system.power_profiles = profiles;
+                    if settled || waiting == profile {
+                        self.power_profile_pending = None;
+                    }
+                }
+            }
+            backend::Event::BatteryChargeLimit { limit, epoch } => {
+                // Polls and write read-backs each take a fresh stamp, so the
+                // newest sample always wins.
+                if epoch <= self.battery_charge_epoch {
+                    return;
+                }
+                self.battery_charge_epoch = epoch;
+                self.battery_charge_limit = limit;
             }
             backend::Event::Preferences(prefs) => {
                 if !self.local_preferences && self.prefs != prefs {
@@ -529,14 +1283,52 @@ impl Host {
                     self.targets();
                 }
             }
+            backend::Event::PreferencesPatch(patch) => {
+                let mut next = self.prefs.clone();
+                if next.apply_patch(&patch).is_ok() && next != self.prefs {
+                    let structural = next.dock_position != self.prefs.dock_position
+                        || next.dock_auto_hide != self.prefs.dock_auto_hide
+                        || next.dock_hidden != self.prefs.dock_hidden;
+                    if !next.dock_auto_hide {
+                        self.auto_hidden = false;
+                    }
+                    if next.reduce_motion != self.prefs.reduce_motion {
+                        self.core(CoreAction::SetReducedMotion {
+                            enabled: next.reduce_motion,
+                            platform: false,
+                            initialize_only: false,
+                        });
+                    }
+                    self.prefs = next;
+                    self.save(cx);
+                    if structural {
+                        self.rebuild(cx);
+                    }
+                    self.targets();
+                    self.changed(cx);
+                }
+            }
             backend::Event::Catalog(catalog) => {
-                self.catalog = Arc::new(catalog);
+                let catalog = Arc::new(catalog);
+                self.catalog = catalog.clone();
+                for output in self.outputs.values() {
+                    if let Some(desktop) = output.desktop {
+                        let catalog = catalog.clone();
+                        let _ =
+                            desktop.update(cx, |desktop, _, cx| desktop.set_catalog(catalog, cx));
+                    }
+                }
                 self.targets();
             }
             backend::Event::Command(command) => match command.as_str() {
-                "launcher" | "spotlight" => self.handle(Action::Panel(Panel::Apps), cx),
+                "launcher" => self.handle(Action::Launcher, cx),
+                "spotlight" => self.handle(Action::Panel(Panel::Spotlight), cx),
                 "close" => self.handle(Action::Close, cx),
-                "preferences" => self.handle(Action::Panel(Panel::Preferences), cx),
+                "preferences" => self.handle(Action::Settings, cx),
+                "wallpaper" => self.handle(Action::PickWallpaper, cx),
+                "reload-icons" => {
+                    crate::icons::set_dark(self.prefs.theme != "light");
+                }
                 "screenshot" => self.handle(Action::Panel(Panel::Screenshot), cx),
                 "reload" => {
                     let _ = self.backend.send(backend::Command::RefreshCatalog);
@@ -544,6 +1336,7 @@ impl Host {
                 "control-center" | "quick-settings" => {
                     self.handle(Action::Panel(Panel::Controls), cx)
                 }
+                "battery" => self.handle(Action::Panel(Panel::Battery), cx),
                 "notifications" => self.handle(Action::Panel(Panel::Notifications), cx),
                 "clipboard" | "recent" | "recent-content" => {
                     self.handle(Action::Panel(Panel::Recent), cx)
@@ -553,6 +1346,16 @@ impl Host {
                 }
                 _ => {}
             },
+            backend::Event::SetWallpaper(path) => {
+                self.current_wallpaper = Some(path.clone());
+                self.refresh_bar_band(Some(path.clone()), cx);
+                for output in self.outputs.values() {
+                    if let Some(desktop) = output.desktop {
+                        let path = path.clone();
+                        let _ = desktop.update(cx, |view, _, cx| view.set_wallpaper(path, cx));
+                    }
+                }
+            }
             backend::Event::Screenshot { path, is_preview } => {
                 if !is_preview {
                     if let Some(path) = path {
@@ -563,7 +1366,7 @@ impl Host {
             }
             backend::Event::Error(error) => self.show_error(error, cx),
         }
-        self.changed(cx);
+        self.changed_inner(cx, dock_dirty);
     }
     fn service_event(&mut self, event: services::Event, cx: &mut Context<Self>) {
         match event {
@@ -574,7 +1377,7 @@ impl Host {
                         item.unread && !self.notifications.iter().any(|old| old.id == item.id)
                     })
                     .cloned();
-                self.notifications = items;
+                self.notifications = Arc::new(items);
                 if self
                     .toast_id
                     .is_some_and(|id| !self.notifications.iter().any(|item| item.id == id))
@@ -590,13 +1393,26 @@ impl Host {
                     }
                 }
             }
-            services::Event::Tray(items) => self.tray = items,
+            services::Event::Tray(items) => {
+                // A tray owner that exits (often from its own Quit row) takes
+                // its bar icon with it. The popup belongs to that icon, so a
+                // stale menu must not linger over the vanished anchor; drop it
+                // at once instead of riding the usual closing fade.
+                let owner_gone = match &self.panel {
+                    Some(Panel::Tray(id)) => !items.iter().any(|item| &item.id == id),
+                    _ => false,
+                };
+                self.tray = Arc::new(items);
+                if owner_gone {
+                    self.discard(cx);
+                }
+            }
             services::Event::History {
                 entries,
                 paused,
                 available,
             } => {
-                self.history = entries;
+                self.history = Arc::new(entries);
                 self.clipboard_paused = paused;
                 self.clipboard_available = available;
             }
@@ -605,18 +1421,88 @@ impl Host {
                     self.tray_menu = self.remap_expanded(items);
                 }
             }
+            services::Event::AuthRequest(request) => {
+                if self.auth.is_none() {
+                    let prompt = String::new();
+                    self.auth = Some(services::AuthView {
+                        request,
+                        prompt,
+                        echo: false,
+                        error: None,
+                        info: None,
+                        submitting: false,
+                    });
+                    self.show_auth(cx);
+                }
+            }
+            services::Event::AuthPrompt { cookie, text, echo } => {
+                if let Some(auth) = self.auth.as_mut().filter(|a| a.request.cookie == cookie) {
+                    auth.prompt = text;
+                    auth.echo = echo;
+                    auth.submitting = false;
+                }
+            }
+            services::Event::AuthInfo { cookie, text } => {
+                if let Some(auth) = self.auth.as_mut().filter(|a| a.request.cookie == cookie) {
+                    auth.info = Some(text);
+                }
+            }
+            services::Event::AuthError { cookie, text } => {
+                if let Some(auth) = self.auth.as_mut().filter(|a| a.request.cookie == cookie) {
+                    auth.error = Some(text);
+                    auth.submitting = false;
+                }
+            }
+            services::Event::AuthFailed { cookie, text } => {
+                if let Some(auth) = self.auth.as_mut().filter(|a| a.request.cookie == cookie) {
+                    auth.error = Some(text);
+                    auth.submitting = false;
+                }
+            }
+            services::Event::AuthClosed { cookie } => {
+                if self
+                    .auth
+                    .as_ref()
+                    .is_some_and(|auth| auth.request.cookie == cookie)
+                {
+                    self.dismiss_auth(cx);
+                }
+            }
+            services::Event::AuthStatus(status) => {
+                // P1 keeps the diagnostic quiet; the preferences surface will
+                // show it in P2. A conflict is the usual reason a third-party
+                // agent still owns the dialogs.
+                if let Some(reason) = status.reason {
+                    eprintln!("polkit: {reason}");
+                }
+            }
             services::Event::Error(error) => self.show_error(error, cx),
         }
-        self.changed(cx);
+        self.changed_inner(cx, false);
     }
     pub fn changed(&mut self, cx: &mut Context<Self>) {
+        self.changed_inner(cx, true);
+    }
+    fn changed_inner(&mut self, cx: &mut Context<Self>, notify_dock: bool) {
+        // The icon theme follows the shell appearance: dark uses the theme's
+        // `-dark` variant. Icon resolution only ever asks for "the current
+        // theme", so this is the single place that picks the variant.
+        crate::icons::set_dark(self.prefs.surface_appearance().dark);
         self.revision = self.revision.wrapping_add(1);
         cx.notify();
         let state = Arc::new(self.snapshot());
         for view in self.outputs.values() {
             let metrics = self.dock_metrics(view.width, view.height);
             let thickness = metrics.thickness;
-            let dimensions = size(px(metrics.surface_width), px(metrics.surface_height));
+            let dock_gap = if self.prefs.dock_position == DockPosition::Bottom {
+                crate::app::panels::DOCK_EDGE_GAP
+            } else {
+                0.
+            };
+            let dimensions = size(
+                px(metrics.surface_width),
+                px(metrics.surface_height + dock_gap),
+            );
             let _ = view.bar.update(cx, |v, window, cx| {
                 v.state = state.clone();
                 let desired = size(px(view.width), px(self.prefs.bar_height as f32));
@@ -658,7 +1544,8 @@ impl Host {
             if let Some(dock) = view.dock {
                 let _ = dock.update(cx, |v, window, cx| {
                     v.state = state.clone();
-                    if window.viewport_size() != dimensions {
+                    let resized = window.viewport_size() != dimensions;
+                    if resized {
                         window.resize(dimensions);
                     }
                     window.set_layer_exclusive_zone(if self.prefs.dock_auto_hide {
@@ -666,7 +1553,9 @@ impl Host {
                     } else {
                         thickness.round() as i32 + 8
                     });
-                    cx.notify()
+                    if notify_dock || resized {
+                        cx.notify();
+                    }
                 });
             }
         }
@@ -684,7 +1573,15 @@ impl Host {
                     )
                 })
                 .map(|panel| {
-                    let output = self.active_output();
+                    // A dynamic popup belongs to the output that opened it.
+                    // Using the keyboard-focused output here would resize a
+                    // Dock preview on an unfocused monitor to the focused
+                    // monitor's geometry, moving its cards to the other Dock.
+                    let output = self
+                        .panel_output
+                        .clone()
+                        .filter(|output| self.outputs.contains_key(output))
+                        .unwrap_or_else(|| self.active_output());
                     let (w, h) = self
                         .outputs
                         .get(&output)
@@ -708,7 +1605,184 @@ impl Host {
                 cx.notify()
             });
         }
+        if let Some(menu) = self.menu {
+            // The card lists live windows, so it follows a refreshed snapshot
+            // just like the launcher under it.
+            let _ = menu.update(cx, |v, _, cx| {
+                v.state = state.clone();
+                cx.notify()
+            });
+        }
+        if let Some(menu) = self.spotlight_menu {
+            // Keep the card's host view current (e.g. a clipboard read-back)
+            // and let its trigger state settle after the window lands.
+            let _ = menu.update(cx, |v, _, cx| {
+                v.state = state.clone();
+                cx.notify()
+            });
+        }
+        if let Some(window) = self.auth_window {
+            // Prompts, PAM errors and the submitting flag all live in the
+            // snapshot; the dialog repaints from the same state as every other
+            // surface.
+            let _ = window.update(cx, |v, _, cx| {
+                v.state = state.clone();
+                cx.notify()
+            });
+        }
     }
+    /// Debounce a palette query, then walk the home directory off the UI
+    /// thread. Results carry the generation they were requested under, so a
+    /// slower walk cannot overwrite a newer query's rows.
+    fn search_files(&mut self, query: String, cx: &mut Context<Self>) {
+        self.file_search_generation = self.file_search_generation.wrapping_add(1);
+        let generation = self.file_search_generation;
+        self.file_query = query.clone();
+        self.file_search_error = None;
+        if query.trim().is_empty() {
+            self.file_hits = Arc::default();
+            self.file_searching = false;
+            self.changed(cx);
+            return;
+        }
+        self.file_searching = true;
+        self.changed(cx);
+        let root = self
+            .environment
+            .get("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/"));
+        if !root.is_dir() {
+            self.file_searching = false;
+            self.file_search_error = Some("找不到可搜索的主目录".to_owned());
+            self.changed(cx);
+            return;
+        }
+        let executor = cx.background_executor().clone();
+        cx.spawn(async move |host, cx| {
+            executor.timer(Duration::from_millis(140)).await;
+            let hits = executor
+                .spawn(async move { clarion_launcher::files::search(&root, &query, 50) })
+                .await;
+            let _ = host.update(cx, |host, cx| {
+                if host.file_search_generation != generation {
+                    return;
+                }
+                host.file_hits = Arc::new(hits);
+                host.file_searching = false;
+                host.changed(cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Sample the strip behind the menu bar on a worker thread. A missing or
+    /// unreadable wallpaper leaves the bar on its plain theme tint.
+    fn refresh_bar_band(&mut self, path: Option<PathBuf>, cx: &mut Context<Self>) {
+        self.bar_band_generation = self.bar_band_generation.wrapping_add(1);
+        let generation = self.bar_band_generation;
+        let Some(path) = path else {
+            if self.bar_band.take().is_some() {
+                self.changed(cx);
+            }
+            return;
+        };
+        let executor = cx.background_executor().clone();
+        cx.spawn(async move |host, cx| {
+            let band = executor
+                .spawn(async move { crate::wallpapers::bar_band(&path) })
+                .await;
+            let _ = host.update(cx, |host, cx| {
+                // A slower decode must not overwrite a newer wallpaper.
+                if host.bar_band_generation == generation && host.bar_band != band {
+                    host.bar_band = band;
+                    host.changed(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Scan the picture folders once per gallery visit. The existing scan is
+    /// kept on screen while a refresh runs, so entering the mode never blinks.
+    fn scan_wallpapers(&mut self, cx: &mut Context<Self>) {
+        if self.wallpaper_scanning {
+            return;
+        }
+        self.wallpaper_scanning = true;
+        self.wallpapers = Arc::new(Vec::new());
+        self.wallpaper_batches = Default::default();
+        self.changed(cx);
+        let environment = self.environment.clone();
+        let scan_environment = environment.clone();
+        // Finished batches travel to the main thread separately, so the
+        // gallery fills while the pool is still decoding.
+        let (batch_tx, batch_rx) = async_channel::unbounded();
+        cx.spawn(async move |_, cx| {
+            let sender = batch_tx.clone();
+            cx.background_executor()
+                .spawn(async move {
+                    crate::wallpapers::scan_streaming(&scan_environment, |index, entries| {
+                        // Closing the channel is the scan-complete signal; a
+                        // failed send only means the reader already stopped.
+                        let _ = sender.send_blocking((index, entries));
+                    });
+                })
+                .await;
+            // `batch_tx` drops here, closing the reader once the last batch
+            // has been consumed.
+        })
+        .detach();
+        cx.spawn(async move |host, cx| {
+            while let Ok((index, entries)) = batch_rx.recv().await {
+                let _ = host.update(cx, |host, cx| {
+                    let flushed = host.wallpaper_batches.insert(index, entries);
+                    if !flushed.is_empty() {
+                        Arc::make_mut(&mut host.wallpapers).extend(flushed);
+                        host.changed(cx);
+                    }
+                });
+            }
+            let _ = host.update(cx, |host, cx| host.finish_wallpaper_scan(&environment, cx));
+        })
+        .detach();
+    }
+
+    /// The streamed scan has ended. Re-read the applied wallpaper so the bar
+    /// and the gallery's current mark agree with what is on the desktop.
+    fn finish_wallpaper_scan(
+        &mut self,
+        environment: &std::collections::HashMap<String, String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.wallpaper_scanning = false;
+        self.wallpaper_batches = Default::default();
+        if let Some(current) = crate::wallpapers::current_wallpaper(environment) {
+            let resample = self.current_wallpaper.as_ref() != Some(&current);
+            self.current_wallpaper = Some(current.clone());
+            if resample {
+                self.refresh_bar_band(Some(current), cx);
+            }
+        }
+        // A scan that outlived its gallery should not leave the decoded
+        // thumbnails resident for the rest of the session.
+        if self.panel != Some(Panel::Spotlight) {
+            self.wallpapers = Arc::new(Vec::new());
+        }
+        self.changed(cx);
+    }
+
+    /// The gallery is gone; drop its decoded thumbnails. A later visit rescans,
+    /// and the freedesktop preview cache keeps that cheap.
+    fn release_wallpapers(&mut self, cx: &mut Context<Self>) {
+        if self.wallpaper_scanning || self.wallpapers.is_empty() {
+            return;
+        }
+        self.wallpapers = Arc::new(Vec::new());
+        self.wallpaper_batches = Default::default();
+        self.changed(cx);
+    }
+
     pub fn core(&self, action: CoreAction) {
         let _ = self.backend.send(backend::Command::Action(action));
     }
@@ -724,8 +1798,13 @@ impl Host {
     fn apply(&mut self, action: Action, cx: &mut Context<Self>) {
         self.idle_since = Instant::now();
         match action {
-            Action::DockHover(hovered) => {
-                self.dock_hover = hovered;
+            Action::DockHover { output, hovered } => {
+                if hovered {
+                    self.dock_hover_outputs.insert(output);
+                } else {
+                    self.dock_hover_outputs.remove(&output);
+                }
+                self.dock_hover = !self.dock_hover_outputs.is_empty();
                 if hovered && self.auto_hidden {
                     self.auto_hidden = false;
                     self.reconcile_docks(cx);
@@ -742,16 +1821,155 @@ impl Host {
                 self.dnd = value;
                 self.service.send(services::Command::Dnd(value));
             }
+            Action::ToggleTilingMode => {
+                let next = match self.tiling_mode {
+                    clarion_ipc::TilingMode::Scrolling => clarion_ipc::TilingMode::Dwindle,
+                    clarion_ipc::TilingMode::Dwindle => clarion_ipc::TilingMode::Scrolling,
+                };
+                self.tiling_mode = next;
+                // The compositor owns the workspace mode. Send the explicit
+                // target rather than its own toggle so the button stays in
+                // step with the state it paints.
+                let _ = self
+                    .backend
+                    .send(backend::Command::Action(CoreAction::SwitchTilingMode {
+                        mode: Some(next),
+                    }));
+                self.changed(cx);
+            }
             Action::PickWallpaper => self.desktop_action(DesktopAction::Wallpaper(None), cx),
             Action::Close => self.close(cx),
-            Action::Panel(panel) => {
-                // A non-anchored opener drops its popup at the resting edge.
+            Action::TrayExpand(open) => {
+                self.tray_expanded = open;
+                self.changed(cx);
+            }
+            Action::DesktopEntryMenu { path, x, y } => {
+                let output = self
+                    .dispatch_output
+                    .clone()
+                    .filter(|output| self.outputs.contains_key(output))
+                    .unwrap_or_else(|| self.active_output());
+                if let Some(desktop) = self.outputs.get(&output).and_then(|view| view.desktop) {
+                    let _ = desktop.update(cx, |desktop, window, cx| {
+                        desktop.open_entry_menu(path, point(px(x), px(y)), window, cx)
+                    });
+                }
+            }
+            Action::OnOutput(output, action) => {
+                // Bar and Dock surfaces live on every output. Carry the one
+                // that dispatched the action while it applies, so its popup is
+                // created there instead of on the keyboard-focused output.
+                let previous = self.dispatch_output.replace(output);
+                self.apply(*action, cx);
+                self.dispatch_output = previous;
+            }
+            Action::Launcher => {
                 self.anchored = None;
+                let panel = match self.prefs.launcher_presentation {
+                    LauncherPresentation::Fullscreen => Panel::Apps,
+                    LauncherPresentation::Palette => Panel::Spotlight,
+                };
                 if self.panel.as_ref() == Some(&panel) {
                     self.close(cx);
                 } else {
                     self.open(panel, cx);
                 }
+            }
+            Action::PrefetchDockThumbnails(id) => {
+                if self.prefs.dock_hover_thumbnails {
+                    self.prefetch_dock_thumbnails(id, cx);
+                }
+            }
+            Action::HoverDock { output, id } => {
+                // A hover preview never replaces an already-open popup. The
+                // Dock is behind the modal surface once it opens, so this is
+                // only the first half of the interaction.
+                if self.panel.is_some() {
+                    return;
+                }
+                let has_windows = self
+                    .dock_apps()
+                    .iter()
+                    .find(|app| app.id == id)
+                    .is_some_and(|app| !app.windows.is_empty());
+                if !has_windows || !self.dock_hover_outputs.contains(&output) {
+                    return;
+                }
+                self.dock_hover_popup = true;
+                self.dock_hover_tile = true;
+                let previous = self.dispatch_output.replace(output);
+                self.open(Panel::Dock(id), cx);
+                self.dispatch_output = previous;
+            }
+            Action::DockPreviewTile(over) => {
+                if self.dock_hover_tile != over {
+                    self.dock_hover_tile = over;
+                    self.changed(cx);
+                }
+            }
+            Action::Panel(panel) => {
+                // A non-anchored opener drops its popup at the resting edge.
+                self.anchored = None;
+                let was_hover_preview = self.dock_hover_popup && matches!(&panel, Panel::Dock(_));
+                self.dock_hover_popup = false;
+                if self.panel.as_ref() == Some(&panel) {
+                    if was_hover_preview {
+                        // A right-click on a tile whose preview is up swaps the
+                        // preview for its action menu instead of closing both.
+                        self.open(panel, cx);
+                    } else {
+                        self.close(cx);
+                    }
+                } else {
+                    self.open(panel, cx);
+                }
+            }
+            Action::OpenMenu { id, anchor } => self.open_menu(id, anchor, cx),
+            Action::CloseMenu => self.close_menu(cx),
+            Action::OpenSpotlightMenu(menu) => self.open_spotlight_menu(menu, cx),
+            Action::CloseSpotlightMenu => self.close_spotlight_menu(cx),
+            Action::SpotlightAction(index) => {
+                self.run_spotlight_action(index, cx);
+                self.close_spotlight_menu(cx);
+            }
+            Action::SpotlightMenuStep(forward) => {
+                if let Some(menu) = self.spotlight_menu {
+                    let state = Arc::new(self.snapshot());
+                    let _ = menu.update(cx, |view, _, cx| {
+                        view.state = state.clone();
+                        view.step_spotlight_action(forward, &state, cx);
+                    });
+                }
+            }
+            Action::SpotlightMenuActivate => {
+                let index = self
+                    .spotlight_menu
+                    .and_then(|menu| menu.read(cx).ok())
+                    .map(|view| view.spotlight_menu_selection())
+                    .unwrap_or(0);
+                self.run_spotlight_action(index, cx);
+                self.close_spotlight_menu(cx);
+            }
+            Action::AuthSubmit(secret) => {
+                let Some(auth) = self.auth.as_mut() else {
+                    return;
+                };
+                if auth.submitting {
+                    return;
+                }
+                let cookie = auth.request.cookie.clone();
+                auth.submitting = true;
+                auth.error = None;
+                self.service
+                    .send(services::Command::AuthSubmit { cookie, secret });
+            }
+            Action::AuthCancel => {
+                let Some(auth) = self.auth.as_ref() else {
+                    return;
+                };
+                let cookie = auth.request.cookie.clone();
+                self.service.send(services::Command::AuthCancel { cookie });
+                self.dismiss_auth(cx);
             }
             Action::AnchoredPanel(panel, x) => {
                 self.anchored = Some(x);
@@ -764,9 +1982,17 @@ impl Host {
             Action::Launch(id) => {
                 if let Some(app) = self.catalog.get(&id) {
                     self.auto_hidden = false;
+                    // Count the launch for the palette's smart ordering; the
+                    // worker owns the atomic file write so the UI never blocks.
+                    // The launch itself goes first: it is the command every
+                    // existing observer reads.
+                    Arc::make_mut(&mut self.launch_history).record_launch(&id, unix_millis());
                     let _ = self
                         .backend
                         .send(backend::Command::LaunchDesktop(app.desktop_file.clone()));
+                    let _ = self
+                        .backend
+                        .send(backend::Command::RecordLaunch(id.clone()));
                     if self.prefs.animate_opening_applications && !self.prefs.reduce_motion {
                         let now = Instant::now();
                         let started = self.launches.entry(id.clone()).or_insert(now);
@@ -781,6 +2007,16 @@ impl Host {
                     self.close(cx);
                 }
             }
+            Action::RunDesktopEntry { app, action } => {
+                if let Some(entry) = self.catalog.get(&app) {
+                    self.auto_hidden = false;
+                    let _ = self.backend.send(backend::Command::LaunchDesktopAction(
+                        entry.desktop_file.clone(),
+                        action,
+                    ));
+                    self.close(cx);
+                }
+            }
             Action::Focus(id) => {
                 self.core(CoreAction::FocusWindow { id });
                 self.close(cx);
@@ -791,6 +2027,35 @@ impl Host {
             }
             Action::CloseWindow(id) => {
                 self.core(CoreAction::CloseWindow { id: Some(id) });
+                self.close(cx);
+            }
+            Action::KillApp(id) => {
+                let mut pids: Vec<i32> = Vec::new();
+                let mut unkillable: Vec<u64> = Vec::new();
+                if let Some(app) = self.dock_apps().iter().find(|app| app.id == id) {
+                    for window in &app.windows {
+                        match window.pid {
+                            Some(pid) if pid > 1 => pids.push(pid),
+                            // Portal-owned windows report no pid; closing them
+                            // through the compositor is the only option.
+                            _ => unkillable.push(window.id),
+                        }
+                    }
+                }
+                pids.sort_unstable();
+                pids.dedup();
+                for pid in pids {
+                    // "End process" must reach every window of the application,
+                    // including ones the compositor cannot close through its
+                    // own protocol; SIGTERM still lets the app save its state.
+                    // SAFETY: kill(2) only reads its two scalar arguments.
+                    unsafe {
+                        libc::kill(pid, libc::SIGTERM);
+                    }
+                }
+                for window in unkillable {
+                    self.core(CoreAction::CloseWindow { id: Some(window) });
+                }
                 self.close(cx);
             }
             Action::PinApp(id) => {
@@ -838,6 +2103,32 @@ impl Host {
                 let _ = self.backend.send(backend::Command::OpenPath(path));
                 self.close(cx);
             }
+            Action::OpenUrl(url) => {
+                let _ = self.backend.send(backend::Command::OpenUrl(url));
+            }
+            Action::SearchFiles(query) => self.search_files(query, cx),
+            Action::ScanWallpapers => self.scan_wallpapers(cx),
+            Action::ApplyWallpaper(path) => {
+                self.current_wallpaper = Some(path.clone());
+                self.refresh_bar_band(Some(path.clone()), cx);
+                self.desktop_action(DesktopAction::Wallpaper(Some(path)), cx);
+                self.close(cx);
+            }
+            Action::RevealFile(path) => {
+                // `gio open` on the containing folder is the portable reveal:
+                // every desktop handler can open a directory, and the user
+                // lands one step away from the selected row.
+                let parent = path
+                    .parent()
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from("/"));
+                let _ = self.backend.send(backend::Command::OpenPath(parent));
+                self.close(cx);
+            }
+            Action::PreviewFile(path) => {
+                let _ = self.backend.send(backend::Command::PreviewFile(path));
+                self.close(cx);
+            }
             Action::RefreshFolder(path) => self.request_folder_scan(path, cx),
             Action::SetFolderDisplay(path, display) => {
                 self.configure_folder(&path, |folder| folder.display = display, cx)
@@ -852,8 +2143,8 @@ impl Host {
                 self.configure_folder(&path, |folder| folder.descending = descending, cx)
             }
             Action::FolderDropPreview(active) => {
-                let active = active
-                    && self.prefs.dock_folders.len() < crate::preferences::MAX_DOCK_FOLDERS;
+                let active =
+                    active && self.prefs.dock_folders.len() < crate::preferences::MAX_DOCK_FOLDERS;
                 if self.folder_drop_preview != active {
                     self.folder_drop_preview = active;
                     self.changed(cx);
@@ -866,16 +2157,15 @@ impl Host {
                 if !crate::mime::app_accepts_paths(app, &paths) {
                     return;
                 }
-                self.auto_hidden = false;
-                let _ = self.backend.send(backend::Command::LaunchDesktopWithPaths(
-                    app.desktop_file.clone(),
-                    paths,
-                ));
-                self.prefs.recent_app_ids.retain(|other| other != &app_id);
-                self.prefs.recent_app_ids.insert(0, app_id);
-                self.prefs.recent_app_ids.truncate(24);
-                self.save(cx);
-                self.close(cx);
+                let desktop_file = app.desktop_file.clone();
+                self.launch_app_with_paths(app_id, desktop_file, paths, cx);
+            }
+            Action::OpenRecentPath { app_id, path } => {
+                let Some(app) = self.catalog.get(&app_id) else {
+                    return;
+                };
+                let desktop_file = app.desktop_file.clone();
+                self.launch_app_with_paths(app_id, desktop_file, vec![path], cx);
             }
             Action::Core(action) => self.core(action),
             Action::Service(command) => {
@@ -892,12 +2182,9 @@ impl Host {
                         self.collapsing_menus.push(id);
                         let target = id;
                         cx.spawn(async move |host, cx| {
-                            cx.background_executor()
-                                .timer(Self::SUBMENU_FADE)
-                                .await;
-                            let _ = host.update(cx, |host, cx| {
-                                host.finish_submenu_collapse(target, cx)
-                            });
+                            cx.background_executor().timer(Self::SUBMENU_FADE).await;
+                            let _ = host
+                                .update(cx, |host, cx| host.finish_submenu_collapse(target, cx));
                         })
                         .detach();
                     }
@@ -953,6 +2240,13 @@ impl Host {
                 self.prefs.bar_height = value.clamp(22., 48.);
                 self.save(cx);
             }
+            Action::BarBackground(value) => {
+                if self.prefs.bar_background != value {
+                    self.prefs.bar_background = value;
+                    self.save(cx);
+                    self.changed(cx);
+                }
+            }
             Action::DockPosition(value) => {
                 self.prefs.dock_position = value;
                 self.save(cx);
@@ -973,6 +2267,18 @@ impl Host {
                 self.save(cx);
                 self.changed(cx);
             }
+            Action::DockHoverThumbnails(value) => {
+                self.prefs.dock_hover_thumbnails = value;
+                self.save(cx);
+                self.changed(cx);
+            }
+            Action::LauncherPresentation(value) => {
+                if self.prefs.launcher_presentation != value {
+                    self.prefs.launcher_presentation = value;
+                    self.save(cx);
+                    self.changed(cx);
+                }
+            }
             Action::MagnificationScale(value) => {
                 if value.is_finite() {
                     self.prefs.magnification_scale = value.clamp(1., 2.);
@@ -982,6 +2288,11 @@ impl Host {
             Action::AnimateOpeningApplications(value) => {
                 self.prefs.animate_opening_applications = value;
                 self.save(cx);
+            }
+            Action::ToggleStageManager => {
+                // The compositor owns this toggle; its event stream drives
+                // the control center, so settings and shortcuts stay in sync.
+                self.core(CoreAction::ToggleStageManager {});
             }
             Action::ReduceMotion(value) => {
                 self.prefs.reduce_motion = value;
@@ -995,6 +2306,22 @@ impl Host {
             Action::Settings => {
                 let _ = self.backend.send(backend::Command::OpenSettings);
                 self.close(cx);
+            }
+            Action::DockSettings => {
+                let _ = self
+                    .backend
+                    .send(backend::Command::OpenSettingsPane("dock".into()));
+                self.close(cx);
+            }
+            Action::PaletteCommand(id) => {
+                if let Some(popup) = self.popup {
+                    let _ = popup.update(cx, |view, _, cx| view.palette_command_by_id(&id, cx));
+                }
+            }
+            Action::RunCatalog(id) => {
+                if let Some(popup) = self.popup {
+                    let _ = popup.update(cx, |view, _, cx| view.palette_action_by_id(&id, cx));
+                }
             }
             Action::Screenshot(mode) => {
                 self.close(cx);
@@ -1025,6 +2352,47 @@ impl Host {
                     });
                 })
                 .detach();
+            }
+            Action::PowerProfile(profile) => {
+                // The accent fill waits for the read-back; until then only the
+                // progress ring on the chosen button marks the request.
+                if self.power_profile_pending.is_none()
+                    && self.system.power_profile != Some(profile)
+                {
+                    self.power_profile_pending = Some(profile);
+                    if self
+                        .backend
+                        .send(backend::Command::SetPowerProfile(profile))
+                        .is_err()
+                    {
+                        // The queue refused the request, so no read-back will
+                        // ever settle it.
+                        self.power_profile_pending = None;
+                    }
+                }
+            }
+            Action::BatteryChargeLimit(limit) => {
+                // Only meaningful where the platform exposes a writable
+                // end threshold; the popup hides the slider otherwise.
+                let limit = limit.min(100);
+                if let Some(before) = self.battery_charge_limit {
+                    // Move the thumb at once; the worker's read-back settles
+                    // the value the firmware actually kept.
+                    self.battery_charge_limit = Some(f64::from(limit) / 100.);
+                    if self
+                        .backend
+                        .send(backend::Command::SetBatteryChargeLimit(limit))
+                        .is_err()
+                    {
+                        self.battery_charge_limit = Some(before);
+                    }
+                }
+            }
+            Action::System(action) => {
+                // The worker owns the bus round-trip; the palette just hands
+                // the request over and folds away.
+                let _ = self.backend.send(backend::Command::System(action));
+                self.close(cx);
             }
         }
         self.targets();
@@ -1057,15 +2425,29 @@ impl Host {
             .map(|view| (view.width, view.height))
             .unwrap_or((1200., 800.));
         let geometry = panels::placement(&self.snapshot(), &Panel::Preferences, w, h).bounds;
+        let centre = (
+            f64::from(f32::from(geometry.origin.x)),
+            f64::from(f32::from(geometry.origin.y)),
+        );
+        let width = f32::from(geometry.size.width).round() as i32;
+        let height = f32::from(geometry.size.height).round() as i32;
+        // A floating window rule opens this surface at its natural size in the
+        // middle of the working area, which already reads as centred. Only
+        // correct a window that landed somewhere else: a tiled first
+        // configure, a rule-positioned corner, or another output.
+        if preferences_window_is_placed(window, centre, (width, height)) {
+            self.preferences_placed = Some(id);
+            return;
+        }
         // xdg_toplevel's initial bounds are only a request on Wayland. Place
         // this one owned window explicitly, without changing any client rule.
         if self
             .backend
             .send(backend::Command::PlacePreferences {
                 id,
-                width: f32::from(geometry.size.width).round() as i32,
-                height: f32::from(geometry.size.height).round() as i32,
-                x: f64::from(f32::from(geometry.origin.x))
+                width,
+                height,
+                x: centre.0
                     - if self.prefs.dock_position == DockPosition::Left
                         && !self.prefs.dock_hidden
                         && !self.prefs.dock_auto_hide
@@ -1074,33 +2456,60 @@ impl Host {
                     } else {
                         0.
                     },
-                y: f64::from(f32::from(geometry.origin.y)) - self.prefs.bar_height,
+                y: centre.1 - self.prefs.bar_height,
             })
             .is_ok()
         {
             self.preferences_placed = Some(id);
         }
     }
-    /// A closing fade keeps the surface alive this long; the fade itself is
-    /// an analytic Motion the view samples at its own frame clock. The motion
-    /// settles in about 150ms at the shared response frequency, so the release
-    /// timer adds slack rather than a second animation driver.
-    const POPUP_EXIT: Duration = Duration::from_millis(170);
+    /// A closing fade keeps the surface alive this long. The fade itself is a
+    /// fixed-duration ease-out the view samples at its own frame clock: it
+    /// reaches zero after 260ms, so the release timer only adds the frames it
+    /// takes the surface to paint the final, fully transparent one. Releasing
+    /// on the fade's own end matters: a timer that cuts in while any opacity is
+    /// still on screen makes the card blink out of its last few frames.
+    const POPUP_EXIT: Duration = Duration::from_millis(300);
+    /// A folder zoom-out runs 260ms and must visibly reach the Dock icon and
+    /// rest there for a beat before the surface is released.
+    const FOLDER_POPUP_EXIT: Duration = Duration::from_millis(320);
     fn close(&mut self, cx: &mut Context<Self>) {
         self.preferences_placed = None;
+        // The launcher's menu is not part of the panel's exit ride; it folds
+        // away at once and its launcher keeps focus for the fade.
+        self.dismiss_menu(cx);
+        self.dismiss_spotlight_menu(cx);
         // A fading bar popup repaints and rides out before its surface is
-        // released; anything else dismisses as before, right away.
-        let animate = self
-            .panel
-            .as_ref()
-            .is_some_and(|panel| panels::popup_exit_panel(panel) && !self.prefs.reduce_motion);
+        // released; a grid/list folder does the same with its zoom back onto
+        // the Dock tile. Everything else dismisses right away.
+        let folder_zoom_out = match self.panel.as_ref() {
+            Some(Panel::DockOverflow { .. }) if !cfg!(test) => true,
+            Some(Panel::DockFolder { root }) if !cfg!(test) => {
+                panels::resolved_folder_layout(&self.snapshot(), root) != FolderLayout::Fan
+            }
+            _ => false,
+        };
+        let hover_preview_exit = !cfg!(test)
+            && self.dock_hover_popup
+            && matches!(self.panel.as_ref(), Some(Panel::Dock(_)));
+        let animate = (self.panel.as_ref().is_some_and(panels::popup_exit_panel)
+            || folder_zoom_out
+            || hover_preview_exit)
+            && !self.prefs.reduce_motion;
         if !animate {
+            self.dock_hover_popup = false;
+            self.dock_hover_tile = false;
             self.discard(cx);
+            self.sync_dock_thumbnails(cx);
             return;
         }
         self.cancel_popup_exit(cx);
         let Some(window) = self.popup.take() else {
+            self.dock_hover_popup = false;
+            self.dock_hover_tile = false;
             self.panel = None;
+            self.panel_output = None;
+            self.sync_dock_thumbnails(cx);
             self.folder_drag_layer = false;
             self.tray_menu.clear();
             self.expanded_menus.clear();
@@ -1110,7 +2519,9 @@ impl Host {
         self.exit_generation = self.exit_generation.wrapping_add(1);
         self.panel_exit = true;
         // `panel` stays visible so the fading view keeps painting a real popup;
-        // the release clears it once the surface is gone.
+        // the release clears it once the surface is gone. The hover flag and
+        // the decoded thumbnails also live until then: a closing preview must
+        // keep its card layout instead of swapping to the click menu mid-fade.
         let state = Arc::new(self.snapshot());
         let generation = self.exit_generation;
         let _ = window.update(cx, |view, _, cx| {
@@ -1119,10 +2530,13 @@ impl Host {
         });
         self.exiting = Some(window);
         cx.notify();
+        let wait = if folder_zoom_out {
+            Self::FOLDER_POPUP_EXIT
+        } else {
+            Self::POPUP_EXIT
+        };
         cx.spawn(async move |host, cx| {
-            cx.background_executor()
-                .timer(Self::POPUP_EXIT)
-                .await;
+            cx.background_executor().timer(wait).await;
             let _ = host.update(cx, |host, cx| host.finish_popup_exit(generation, cx));
         })
         .detach();
@@ -1132,7 +2546,13 @@ impl Host {
     fn discard(&mut self, cx: &mut Context<Self>) {
         self.preferences_placed = None;
         self.cancel_popup_exit(cx);
+        // The menu is a surface of its own; it never outlives its launcher.
+        self.dismiss_menu(cx);
+        self.dismiss_spotlight_menu(cx);
+        let was_spotlight = self.panel == Some(Panel::Spotlight);
         self.panel = None;
+        self.panel_output = None;
+        self.dock_recents = Arc::new(Vec::new());
         self.folder_drag_layer = false;
         self.tray_menu.clear();
         self.expanded_menus.clear();
@@ -1140,13 +2560,16 @@ impl Host {
         if let Some(window) = self.popup.take() {
             let _ = window.update(cx, |_, window, _| window.remove_window());
         }
+        if was_spotlight {
+            self.release_wallpapers(cx);
+        }
     }
     /// A failed desktop action shows its hint for this long; a later failure
     /// restarts the timer so the hint stays a transient toast, not a permanent
     /// resident of every popup.
     const ERROR_BANNER: Duration = Duration::from_millis(4000);
     /// A collapsing submenu card fades for this long before the popup
-    /// reclaims its height, matching the popup exit ride's rhythm.
+    /// reclaims its height, close to the popup exit ride's rhythm.
     const SUBMENU_FADE: Duration = Duration::from_millis(170);
     /// The collapse fade ran out: fold the submenu away. A re-expansion
     /// during the fade already removed the id, so this becomes a no-op.
@@ -1164,9 +2587,7 @@ impl Host {
         let generation = self.error_generation;
         cx.notify();
         cx.spawn(async move |host, cx| {
-            cx.background_executor()
-                .timer(Self::ERROR_BANNER)
-                .await;
+            cx.background_executor().timer(Self::ERROR_BANNER).await;
             let _ = host.update(cx, |host, cx| host.release_error(generation, cx));
         })
         .detach();
@@ -1178,7 +2599,7 @@ impl Host {
             return;
         }
         self.error = None;
-        self.changed(cx);
+        self.changed_inner(cx, false);
     }
     /// Weld off an in-flight exit so at most one fade waits for its release.
     /// Carry the user's open submenus onto a refreshed menu. An owner that
@@ -1222,22 +2643,47 @@ impl Host {
         }
         self.panel_exit = false;
         self.panel = None;
+        self.panel_output = None;
+        self.dock_hover_popup = false;
+        self.dock_hover_tile = false;
+        self.dock_recents = Arc::new(Vec::new());
         self.folder_drag_layer = false;
         self.tray_menu.clear();
         self.expanded_menus.clear();
         self.collapsing_menus.clear();
         self.anchored = None;
+        self.sync_dock_thumbnails(cx);
         if let Some(window) = self.exiting.take() {
             let _ = window.update(cx, |_, window, _| window.remove_window());
         }
         self.changed(cx);
+    }
+    /// Launch one catalog application with paths, record the pair and dismiss
+    /// the menu. Both the Dock drop and the recent-document rows use this.
+    fn launch_app_with_paths(
+        &mut self,
+        app_id: String,
+        desktop_file: PathBuf,
+        paths: Vec<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        self.auto_hidden = false;
+        let _ = self.backend.send(backend::Command::LaunchDesktopWithPaths(
+            desktop_file,
+            paths,
+        ));
+        self.prefs.recent_app_ids.retain(|other| other != &app_id);
+        self.prefs.recent_app_ids.insert(0, app_id);
+        self.prefs.recent_app_ids.truncate(24);
+        self.save(cx);
+        self.close(cx);
     }
     fn open(&mut self, panel: Panel, cx: &mut Context<Self>) {
         self.discard(cx);
         if let Panel::Tray(id) = &panel {
             self.service.send(services::Command::GetMenu(id.clone()));
         }
-        if panel == Panel::Apps {
+        if panel == Panel::Apps || panel == Panel::Spotlight {
             let _ = self.backend.send(backend::Command::RefreshCatalog);
         }
         if panel == Panel::Notifications {
@@ -1249,8 +2695,34 @@ impl Host {
                 let _ = toast.update(cx, |_, window, _| window.remove_window());
             }
         }
+        let hover_popup = self.dock_hover_popup && matches!(&panel, Panel::Dock(_));
+        // The preview flag belongs to the Dock panel that opened; any other
+        // opener consumes it so a stale flag cannot revive a preview later.
+        self.dock_hover_popup = hover_popup;
+        if !hover_popup {
+            self.dock_hover_tile = false;
+        }
+        // The click menu offers the app's own recent documents and projects.
+        // They are read when the menu opens, so a changed history is visible
+        // on the next right-click without a watcher.
+        self.dock_recents = match (&panel, hover_popup) {
+            (Panel::Dock(id), false) => self
+                .catalog
+                .get(id)
+                .map(|app| Arc::new(crate::recent_documents::for_app(app, &self.environment)))
+                .unwrap_or_default(),
+            _ => Arc::new(Vec::new()),
+        };
         self.panel = Some(panel);
-        let output = self.active_output();
+        // A popup opened from a bar or Dock belongs to that surface's monitor;
+        // keyboard focus may still sit on a different output.
+        let output = self
+            .dispatch_output
+            .clone()
+            .filter(|output| self.outputs.contains_key(output))
+            .unwrap_or_else(|| self.active_output());
+        self.panel_output = Some(output.clone());
+        self.sync_dock_thumbnails(cx);
         let view = self.outputs.get(&output);
         let display = view.map(|v| v.display);
         let (w, h) = view.map(|v| (v.width, v.height)).unwrap_or((1200., 800.));
@@ -1268,7 +2740,13 @@ impl Host {
             self.preview,
             placement.anchor,
             -1,
-            LayerShellKeyboardInteractivity::Exclusive,
+            if hover_popup {
+                // Hover previews are passive: they must not steal the
+                // application's keyboard focus. Click-open menus still take it.
+                LayerShellKeyboardInteractivity::None
+            } else {
+                LayerShellKeyboardInteractivity::Exclusive
+            },
             placement.margins,
             LayerShellLayer::Overlay,
         );
@@ -1306,14 +2784,17 @@ impl Host {
                 });
             }
             let view = cx.new(|cx| ShellView::new(host, kind, output, state, cx));
-            view.update(cx, |view, cx| view.observe_activation(window, cx));
-            view.read(cx).focus(window, cx);
-            // Grab keyboard focus at the platform level so a later click
-            // elsewhere reports a deactivation and dismisses the popup. Without
-            // this a Dock menu opened by a right-click can keep its grab and
-            // never observe the focus change.
-            if !placement.normal {
-                view.update(cx, |_, _| window.activate_window());
+            if !hover_popup {
+                view.update(cx, |view, cx| view.observe_activation(window, cx));
+                view.read(cx).focus(window, cx);
+                // Grab keyboard focus at the platform level so a later click
+                // elsewhere reports a deactivation and dismisses the popup.
+                // Without this a Dock menu opened by a right-click can keep its
+                // grab and never observe the focus change. Hover previews are
+                // deliberately passive and never activate.
+                if !placement.normal {
+                    view.update(cx, |_, _| window.activate_window());
+                }
             }
             view
         }) {
@@ -1321,7 +2802,262 @@ impl Host {
             Err(error) => {
                 self.show_error(format!("无法打开面板：{error}"), cx);
                 self.panel = None;
+                self.panel_output = None;
+                self.dock_hover_popup = false;
+                self.dock_hover_tile = false;
+                self.clear_thumbnail_targets(cx);
+                self.clear_thumbnail_images(cx);
             }
+        }
+    }
+    /// Open one launcher tile's application menu as a surface of its own over
+    /// the launcher. The launcher keeps its window, draft and selection; only
+    /// the keyboard moves to the menu while it is up. A card painted into the
+    /// launcher's window could never be frosted — the compositor blurs what lies
+    /// behind a surface, never its own content.
+    fn open_menu(&mut self, id: String, anchor: (i32, i32), cx: &mut Context<Self>) {
+        self.dismiss_menu(cx);
+        if !matches!(self.panel, Some(Panel::Apps | Panel::Spotlight)) {
+            return;
+        }
+        // The menu belongs to the launcher's monitor, not to whichever output
+        // happens to hold keyboard focus.
+        let output = self
+            .dispatch_output
+            .clone()
+            .filter(|output| self.outputs.contains_key(output))
+            .unwrap_or_else(|| self.active_output());
+        let view = self.outputs.get(&output);
+        let display = view.map(|v| v.display);
+        let (w, h) = view.map(|v| (v.width, v.height)).unwrap_or((1200., 800.));
+        let bounds = Bounds::new(point(px(0.), px(0.)), size(px(w), px(h)));
+        let options = window_options(
+            "clarion-panel",
+            display,
+            bounds,
+            self.preview,
+            LayerShellAnchor::ALL,
+            -1,
+            LayerShellKeyboardInteractivity::Exclusive,
+            LayerShellMargins::default(),
+            LayerShellLayer::Overlay,
+        );
+        let host = cx.entity();
+        // The launcher's application menu mirrors the Dock click menu, recent
+        // documents included.
+        self.dock_recents = self
+            .catalog
+            .get(&id)
+            .map(|app| Arc::new(crate::recent_documents::for_app(app, &self.environment)))
+            .unwrap_or_default();
+        let state = Arc::new(self.snapshot());
+        self.menu_opening = true;
+        let opened = cx.open_window(options, move |window, cx| {
+            let view =
+                cx.new(|cx| ShellView::new_launcher_menu(host, output, state, id, anchor, cx));
+            view.update(cx, |view, cx| view.observe_activation(window, cx));
+            view.read(cx).focus(window, cx);
+            view
+        });
+        self.menu_opening = false;
+        match opened {
+            Ok(window) => {
+                self.menu = Some(window);
+                // Take the keyboard only once the host knows a menu is up: the
+                // launcher's deactivation must not dismiss it as "a click
+                // elsewhere".
+                let _ = window.update(cx, |_, window, _| window.activate_window());
+            }
+            Err(error) => self.show_error(format!("无法打开应用菜单：{error}"), cx),
+        }
+    }
+    /// Fold the launcher's application menu away and hand the keyboard back to
+    /// the launcher, so its field keeps typing.
+    fn close_menu(&mut self, cx: &mut Context<Self>) {
+        if self.dismiss_menu(cx) {
+            if let Some(launcher) = self.popup.as_ref() {
+                let _ = launcher.update(cx, |_, window, _| window.activate_window());
+            }
+        }
+    }
+    /// Release the menu surface without touching the launcher's focus.
+    fn dismiss_menu(&mut self, cx: &mut Context<Self>) -> bool {
+        match self.menu.take() {
+            Some(window) => {
+                let _ = window.update(cx, |_, window, _| window.remove_window());
+                true
+            }
+            None => false,
+        }
+    }
+    /// Present the polkit dialog as its own exclusive overlay. This is a modal
+    /// independent of `popup`: a permission prompt must not discard the
+    /// launcher or settings panel the user was working in.
+    fn show_auth(&mut self, cx: &mut Context<Self>) {
+        if self.auth_window.is_some() {
+            self.changed_inner(cx, false);
+            return;
+        }
+        let output = self.active_output();
+        let view = self.outputs.get(&output);
+        let display = view.map(|v| v.display);
+        let (w, h) = view.map(|v| (v.width, v.height)).unwrap_or((1200., 800.));
+        let bounds = Bounds::new(point(px(0.), px(0.)), size(px(w), px(h)));
+        let options = window_options(
+            "clarion-auth",
+            display,
+            bounds,
+            self.preview,
+            LayerShellAnchor::ALL,
+            -1,
+            LayerShellKeyboardInteractivity::Exclusive,
+            LayerShellMargins::default(),
+            LayerShellLayer::Overlay,
+        );
+        let host = cx.entity();
+        let state = Arc::new(self.snapshot());
+        self.auth_return = self.spotlight_menu.or(self.menu).or(self.popup);
+        let opened = cx.open_window(options, move |window, cx| {
+            let close_host = host.downgrade();
+            let view = cx.new(|cx| ShellView::new_auth(host, output, state, cx));
+            view.read(cx).focus(window, cx);
+            // A platform close (preview mode or a compositor taking the
+            // surface away) must cancel the pending request; otherwise the
+            // service keeps it at the head of the queue forever. Leave the
+            // close callback before touching the Host, as the panel window
+            // does, so the window lease is not held while it is replaced.
+            window.on_window_should_close(cx, move |_, cx| {
+                let close_host = close_host.clone();
+                cx.spawn(async move |cx| {
+                    let _ = close_host.update(cx, |host, cx| host.auth_window_closed(cx));
+                })
+                .detach();
+                false
+            });
+            view
+        });
+        match opened {
+            Ok(window) => {
+                self.auth_window = Some(window);
+                // Focus again after the platform activation: some backends
+                // reset the in-window focus when the surface takes the
+                // keyboard, which would leave the password field deaf to keys.
+                let _ = window.update(cx, |view, window, cx| {
+                    window.activate_window();
+                    view.focus(window, cx);
+                });
+                self.changed_inner(cx, false);
+            }
+            Err(error) => {
+                self.auth = None;
+                self.auth_return = None;
+                self.show_error(format!("无法打开认证窗口：{error}"), cx);
+            }
+        }
+    }
+    /// The platform took the dialog's surface away without the user answering.
+    /// Cancel the request so the authority is not left waiting and a new
+    /// prompt can take the queue.
+    fn auth_window_closed(&mut self, cx: &mut Context<Self>) {
+        self.auth_window = None;
+        self.auth_return = None;
+        if let Some(auth) = self.auth.take() {
+            self.service.send(services::Command::AuthCancel {
+                cookie: auth.request.cookie,
+            });
+            self.changed(cx);
+        }
+    }
+    /// Fold the dialog away and hand the keyboard back to whatever owned it.
+    fn dismiss_auth(&mut self, cx: &mut Context<Self>) -> bool {
+        self.auth = None;
+        let removed = match self.auth_window.take() {
+            Some(window) => {
+                let _ = window.update(cx, |_, window, _| window.remove_window());
+                true
+            }
+            None => false,
+        };
+        if let Some(previous) = self.auth_return.take() {
+            let _ = previous.update(cx, |_, window, _| window.activate_window());
+        }
+        if removed {
+            self.changed_inner(cx, false);
+        }
+        removed
+    }
+    /// Open the palette's `Ctrl+B` card as a frosted surface over the sheet.
+    /// The card's list is derived from the sheet's snapshot, so it answers the
+    /// live selection without a second command table.
+    fn open_spotlight_menu(&mut self, menu: SpotlightMenuSnapshot, cx: &mut Context<Self>) {
+        self.dismiss_spotlight_menu(cx);
+        if self.panel != Some(Panel::Spotlight) {
+            return;
+        }
+        let output = menu.output.clone();
+        let view = self.outputs.get(&output);
+        let display = view.map(|v| v.display);
+        let (w, h) = view.map(|v| (v.width, v.height)).unwrap_or((1200., 800.));
+        let bounds = Bounds::new(point(px(0.), px(0.)), size(px(w), px(h)));
+        let options = window_options(
+            "clarion-panel",
+            display,
+            bounds,
+            self.preview,
+            LayerShellAnchor::ALL,
+            -1,
+            LayerShellKeyboardInteractivity::Exclusive,
+            LayerShellMargins::default(),
+            LayerShellLayer::Overlay,
+        );
+        let host = cx.entity();
+        let state = Arc::new(self.snapshot());
+        self.spotlight_menu_opening = true;
+        let opened = cx.open_window(options, move |window, cx| {
+            let view = cx.new(|cx| ShellView::new_spotlight_menu(host, state, menu, cx));
+            view.read(cx).focus(window, cx);
+            view
+        });
+        self.spotlight_menu_opening = false;
+        match opened {
+            Ok(window) => {
+                self.spotlight_menu = Some(window);
+                // The sheet's window must not read the menu's keyboard grab as
+                // "the user left the launcher".
+                let _ = window.update(cx, |_, window, _| window.activate_window());
+                self.changed(cx);
+            }
+            Err(error) => self.show_error(format!("无法打开快捷操作：{error}"), cx),
+        }
+    }
+    /// Fold the card and hand the keyboard back to the sheet.
+    fn close_spotlight_menu(&mut self, cx: &mut Context<Self>) {
+        if self.dismiss_spotlight_menu(cx) {
+            if let Some(popup) = self.popup {
+                let _ = popup.update(cx, |_, window, _| window.activate_window());
+            }
+            self.changed(cx);
+        }
+    }
+    /// Release the card surface without touching the sheet's focus.
+    fn dismiss_spotlight_menu(&mut self, cx: &mut Context<Self>) -> bool {
+        match self.spotlight_menu.take() {
+            Some(window) => {
+                let _ = window.update(cx, |_, window, _| window.remove_window());
+                true
+            }
+            None => false,
+        }
+    }
+    /// Run the card's row `index` on the sheet. The card surface mirrors the
+    /// sheet's selection, so the index is the same list the keyboard walks.
+    fn run_spotlight_action(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(popup) = self.popup {
+            let state = Arc::new(self.snapshot());
+            let _ = popup.update(cx, |view, _, cx| {
+                view.state = state.clone();
+                view.run_spotlight_action(index, &state, cx);
+            });
         }
     }
     fn show_toast(&mut self, id: u32, cx: &mut Context<Self>) {
@@ -1352,7 +3088,10 @@ impl Host {
                     0,
                     LayerShellKeyboardInteractivity::None,
                     LayerShellMargins {
-                        top: self.prefs.bar_height as i32 + 14,
+                        // The bar's exclusive zone already starts the overlay
+                        // below the menu bar; adding the bar height here again
+                        // pushed the banner a whole bar-height down.
+                        top: 14,
                         right: 14,
                         ..Default::default()
                     },
@@ -1435,6 +3174,51 @@ impl Host {
         })
     }
     pub fn dock_apps(&self) -> Vec<DockApp> {
+        self.dock_apps_arc().as_ref().clone()
+    }
+
+    fn dock_apps_arc(&self) -> Arc<Vec<DockApp>> {
+        let key = self.dock_apps_key();
+        {
+            let cache = self.dock_apps_cache.borrow();
+            if let Some((cached_key, apps)) = cache.as_ref() {
+                if *cached_key == key {
+                    return apps.clone();
+                }
+            }
+        }
+        let apps = Arc::new(self.build_dock_apps());
+        *self.dock_apps_cache.borrow_mut() = Some((key, apps.clone()));
+        apps
+    }
+
+    /// A cheap key over everything `build_dock_apps` reads. Any direct
+    /// preference or window mutation invalidates the cached row without
+    /// rebuilding it, and the one-second clock heartbeat keeps the same key.
+    fn dock_apps_key(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        std::sync::Arc::as_ptr(&self.catalog).hash(&mut hash);
+        self.prefs.pinned_app_ids.hash(&mut hash);
+        self.prefs.dock_order.hash(&mut hash);
+        self.prefs.recent_app_ids.hash(&mut hash);
+        self.prefs.use_original_icons.hash(&mut hash);
+        self.prefs.show_recent_applications.hash(&mut hash);
+        for window in &self.desktop.windows {
+            window.id.hash(&mut hash);
+            window.title.hash(&mut hash);
+            window.app_id.hash(&mut hash);
+            window.workspace_id.hash(&mut hash);
+            window.is_minimized.hash(&mut hash);
+            window.is_focused.hash(&mut hash);
+            window.is_floating.hash(&mut hash);
+            window.is_urgent.hash(&mut hash);
+        }
+        hash.finish()
+    }
+
+    fn build_dock_apps(&self) -> Vec<DockApp> {
         let mut ids = self.pinned();
         for window in &self.desktop.windows {
             let id = self
@@ -1469,6 +3253,8 @@ impl Host {
                     .filter(|w| {
                         if id.starts_with("window:") {
                             synthetic_dock_id(w) == id
+                        } else if let Some(app) = app {
+                            window_matches_app(w, app)
                         } else {
                             window_matches_app_id(w, &id)
                         }
@@ -1493,7 +3279,18 @@ impl Host {
                     {
                         themed_dock_icons().get("generic-application.svg").cloned()
                     } else if self.prefs.use_original_icons {
-                        app.and_then(|app| app.icon_path.clone())
+                        app.and_then(|app| app.icon_path.clone()).or_else(|| {
+                            // A running window the catalog cannot match (a
+                            // NoDisplay helper, or a WM class without a desktop
+                            // entry) still names its artwork by its app id.
+                            let name = windows
+                                .first()
+                                .and_then(|window| window.app_id.as_deref())
+                                .filter(|name| !name.is_empty())?;
+                            crate::icons::resolve(name).or_else(|| {
+                                crate::icons::resolve(name.trim_end_matches(".desktop"))
+                            })
+                        })
                     } else {
                         let name = app
                             .map(|app| app.id.as_str())
@@ -1527,6 +3324,36 @@ impl Host {
             self.handle(Action::Launch(app.id.clone()), cx);
         }
     }
+    /// Bring a running application back to the screen and focus it. A
+    /// notification and a tray item name their application instead of a desktop
+    /// id, so the match runs from the id to the visible name.
+    pub fn focus_app_named(&mut self, name: &str, cx: &mut Context<Self>) {
+        let needle = name.trim().to_lowercase();
+        if needle.is_empty() {
+            return;
+        }
+        let apps = self.dock_apps();
+        let Some(app) = apps.iter().find(|app| {
+            !app.windows.is_empty()
+                && !app.name.is_empty()
+                && (app.id.to_lowercase() == needle
+                    || app.name.to_lowercase() == needle
+                    || app.name.to_lowercase().contains(&needle)
+                    || needle.contains(&app.name.to_lowercase()))
+        }) else {
+            return;
+        };
+        let Some(window) = app.windows.iter().max_by_key(|window| {
+            (
+                !window.is_minimized,
+                window.focus_timestamp.map(|time| (time.secs, time.nanos)),
+                std::cmp::Reverse(window.id),
+            )
+        }) else {
+            return;
+        };
+        self.handle(Action::Focus(window.id), cx);
+    }
     /// Fold a drawer reorder back into the full pinned arrangement. The overflow
     /// drawer shows only a subset of the pinned group, so a new drawer order is
     /// written into the positions those applications already occupy while every
@@ -1553,6 +3380,7 @@ impl Host {
     }
     fn rebuild(&mut self, cx: &mut Context<Self>) {
         self.dock_hover = false;
+        self.dock_hover_outputs.clear();
         self.dock_edge_hover = false;
         for (_, v) in std::mem::take(&mut self.outputs) {
             let _ = v.bar.update(cx, |_, w, _| w.remove_window());
@@ -1667,6 +3495,7 @@ impl Host {
             } else {
                 let environment = self.environment.clone();
                 let actions = self.desktop_actions.clone();
+                let catalog = self.catalog.clone();
                 let output = name.clone();
                 let appearance = self.prefs.surface_appearance();
                 cx.open_window(
@@ -1687,6 +3516,7 @@ impl Host {
                                 output,
                                 environment,
                                 actions,
+                                catalog,
                                 false,
                                 appearance,
                                 cx,
@@ -1767,6 +3597,8 @@ impl Host {
         }
     }
     fn remove_output(&mut self, name: &str, cx: &mut Context<Self>) {
+        self.dock_hover_outputs.remove(name);
+        self.dock_hover = !self.dock_hover_outputs.is_empty();
         if let Some(v) = self.outputs.remove(name) {
             let _ = v.bar.update(cx, |_, window, _| window.remove_window());
             if let Some(dock) = v.dock {
@@ -1793,8 +3625,8 @@ impl Host {
             width,
             height,
         );
-        let (pinned, running, recent) = dock_app_counts(&apps);
-        metrics.restrict_overflow(pinned, running, recent);
+        let (pinned_running, pinned_idle, running, recent) = dock_app_counts(&apps);
+        metrics.restrict_overflow(pinned_running, pinned_idle, running, recent);
         metrics
     }
     fn create_dock(
@@ -1813,7 +3645,14 @@ impl Host {
             DockPosition::Left => anchor.left = true,
             DockPosition::Right => anchor.right = true,
         };
-        let size = size(px(metrics.surface_width), px(metrics.surface_height));
+        let bottom_dock = self.prefs.dock_position == DockPosition::Bottom;
+        let surface_height = metrics.surface_height
+            + if bottom_dock {
+                crate::app::panels::DOCK_EDGE_GAP
+            } else {
+                0.
+            };
+        let size = size(px(metrics.surface_width), px(surface_height));
         let bounds = Bounds::centered(Some(display), size, cx);
         let host = cx.entity();
         let output = name.to_owned();
@@ -1832,11 +3671,9 @@ impl Host {
                 },
                 LayerShellKeyboardInteractivity::None,
                 LayerShellMargins {
-                    bottom: if self.prefs.dock_position == DockPosition::Bottom {
-                        8
-                    } else {
-                        0
-                    },
+                    // A bottom Dock reaches the screen edge; the reserved gap
+                    // lives inside the surface so the hover region covers it.
+                    bottom: 0,
                     left: if self.prefs.dock_position == DockPosition::Left {
                         8
                     } else {
@@ -1856,6 +3693,15 @@ impl Host {
         .ok()
     }
     fn tick(&mut self, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        let resumed = now.duration_since(self.last_tick) > Duration::from_secs(2);
+        self.last_tick = now;
+        if resumed {
+            // The compositor may have re-armed pointer focus, scales or layer
+            // input regions while this process was paused. Refresh the state
+            // pushed to every surface before the regular reconcile pass.
+            self.changed(cx);
+        }
         self.reconcile_outputs(cx);
         if self.targets_pending {
             self.targets();
@@ -1930,12 +3776,8 @@ impl Host {
         if self.prefs.minimize_into_app && !self.prefs.dock_hidden {
             for (name, output) in &self.outputs {
                 let metrics = self.dock_metrics(output.width, output.height);
-                let (surface_x, surface_y) = panels::dock_surface_origin(
-                    &state,
-                    &metrics,
-                    output.width,
-                    output.height,
-                );
+                let (surface_x, surface_y) =
+                    panels::dock_surface_origin(&state, &metrics, output.width, output.height);
                 let slots = metrics.samples(None, 0.);
                 let icon = f64::from(metrics.icon_size);
                 let inset = f64::from(metrics.inset);
@@ -1953,10 +3795,7 @@ impl Host {
                             surface_x as f64 + main,
                             surface_y as f64 + f64::from(metrics.cross_padding) + inset,
                         ),
-                        DockPosition::Left => (
-                            surface_x as f64 + inset,
-                            surface_y as f64 + main,
-                        ),
+                        DockPosition::Left => (surface_x as f64 + inset, surface_y as f64 + main),
                         DockPosition::Right => (
                             surface_x as f64
                                 + f64::from(metrics.surface_width - metrics.thickness)
@@ -1964,9 +3803,7 @@ impl Host {
                             surface_y as f64 + main,
                         ),
                     };
-                    if main + icon
-                        > f64::from(metrics.main_padding + metrics.length) + 0.001
-                    {
+                    if main + icon > f64::from(metrics.main_padding + metrics.length) + 0.001 {
                         continue;
                     }
                     for window in &app.windows {
@@ -2089,9 +3926,34 @@ fn output_dimensions(
         .unwrap_or((f32::from(fallback.width), f32::from(fallback.height)))
 }
 
+/// How far a preferences window may sit from the requested output centre and
+/// still count as already placed. A new floating window is centred in the
+/// working area, which differs from the output centre by about half the gap
+/// between the top and bottom reserved zones: a few points, never a real jump.
+const PREFERENCES_PLACEMENT_SLACK: f64 = 64.;
+
+/// Whether the compositor already opened the preferences window floating at
+/// its natural size near the requested centre. Moving such a window would
+/// animate a visible drift after it appeared.
+fn preferences_window_is_placed(
+    window: &clarion_ipc::Window,
+    centre: (f64, f64),
+    size: (i32, i32),
+) -> bool {
+    window.is_floating
+        && window.layout.window_size == size
+        && window
+            .layout
+            .tile_pos_in_workspace_view
+            .is_some_and(|(x, y)| {
+                (x - centre.0).abs() <= PREFERENCES_PLACEMENT_SLACK
+                    && (y - centre.1).abs() <= PREFERENCES_PLACEMENT_SLACK
+            })
+}
+
 // Mirror the layer-shell role declaration at each call site.
 #[allow(clippy::too_many_arguments)]
-fn window_options(
+pub(crate) fn window_options(
     namespace: &'static str,
     display: Option<DisplayId>,
     bounds: Bounds<Pixels>,
@@ -2121,8 +3983,10 @@ fn window_options(
         },
         display_id: display,
         window_background: if preview
-            || matches!(namespace, "clarion-desktop" | "clarion-dock-edge")
-        {
+            || matches!(
+                namespace,
+                "clarion-desktop" | "clarion-desktop-menu" | "clarion-dock-edge"
+            ) {
             WindowBackgroundAppearance::Transparent
         } else {
             WindowBackgroundAppearance::Blurred
@@ -2149,6 +4013,7 @@ impl AssetSource for ShellAssets {
             "scan.svg" => include_bytes!("../assets/icons/scan.svg"),
             "sliders.svg" => include_bytes!("../assets/icons/sliders.svg"),
             "bell.svg" => include_bytes!("../assets/icons/bell.svg"),
+            "bell-off.svg" => include_bytes!("../assets/icons/bell-off.svg"),
             "circle.svg" => include_bytes!("../assets/icons/circle.svg"),
             "control-center.svg" => include_bytes!("../assets/icons/control-center.svg"),
             "moon.svg" => include_bytes!("../assets/icons/moon.svg"),
@@ -2164,6 +4029,8 @@ impl AssetSource for ShellAssets {
             "menu-ring.svg" => include_bytes!("../assets/icons/menu-ring.svg"),
             "menu-check.svg" => include_bytes!("../assets/icons/menu-check.svg"),
             "chevron-right.svg" => include_bytes!("../assets/icons/chevron-right.svg"),
+            "chevron-left.svg" => include_bytes!("../assets/icons/chevron-left.svg"),
+            "search.svg" => include_bytes!("../assets/icons/search.svg"),
             "chevron-down.svg" => include_bytes!("../assets/icons/chevron-down.svg"),
             // Absolute paths are resolved system theme icons; serve the file.
             _ => {
@@ -2189,8 +4056,15 @@ pub(crate) mod testing;
 
 /// Split the Dock composition into its three groups. Recent applications are
 /// the unpinned, non-running entries appended from launch history.
-pub(crate) fn dock_app_counts(apps: &[DockApp]) -> (usize, usize, usize) {
-    let pinned = apps.iter().filter(|app| app.pinned).count();
+pub(crate) fn dock_app_counts(apps: &[DockApp]) -> (usize, usize, usize, usize) {
+    let pinned_running = apps
+        .iter()
+        .filter(|app| app.pinned && !app.windows.is_empty())
+        .count();
+    let pinned_idle = apps
+        .iter()
+        .filter(|app| app.pinned && app.windows.is_empty())
+        .count();
     let running = apps
         .iter()
         .filter(|app| !app.pinned && !app.windows.is_empty())
@@ -2199,20 +4073,78 @@ pub(crate) fn dock_app_counts(apps: &[DockApp]) -> (usize, usize, usize) {
         .iter()
         .filter(|app| !app.pinned && app.windows.is_empty())
         .count();
-    (pinned, running, recent)
+    (pinned_running, pinned_idle, running, recent)
 }
 
-/// The tiles the Dock actually paints, in row order. Pinned applications use
-/// the visible prefix, then running applications, then recent applications.
-/// The folded pinned tail is excluded so a recent or running tile is never
-/// displaced by an application waiting in the overflow drawer.
+/// The pinned group in the order the row paints it: applications with open
+/// windows first, so folding the pinned tail never hides an application the
+/// person is using.
+/// The pinned group in row order: every application with open windows keeps
+/// its place, and the closed ones fill the remaining slots in list order. The
+/// row never reshuffles, so a pinned tile stays where the person put it.
+fn pinned_row<'a>(apps: &'a [DockApp], visible: usize) -> Vec<&'a DockApp> {
+    let open = apps
+        .iter()
+        .filter(|app| app.pinned && !app.windows.is_empty())
+        .count();
+    let budget = visible.saturating_sub(open);
+    let mut closed = 0usize;
+    let mut row = Vec::new();
+    for app in apps.iter().filter(|app| app.pinned) {
+        if !app.windows.is_empty() {
+            row.push(app);
+        } else if closed < budget {
+            closed += 1;
+            row.push(app);
+        }
+    }
+    row
+}
+
+/// The applications the overflow drawer holds: the closed pinned applications
+/// the row could not seat, then (only when even the open ones do not fit) the
+/// running tail. A recent tile the row cannot hold is not folded here; it is
+/// simply not painted.
+pub(crate) fn dock_hidden_apps(
+    apps: &[DockApp],
+    metrics: &crate::dock_motion::DockMetrics,
+) -> Vec<String> {
+    let open_pinned = apps
+        .iter()
+        .filter(|app| app.pinned && !app.windows.is_empty())
+        .count();
+    let budget = metrics.visible_pinned.saturating_sub(open_pinned);
+    let mut closed = 0usize;
+    let mut hidden = Vec::new();
+    for app in apps
+        .iter()
+        .filter(|app| app.pinned && app.windows.is_empty())
+    {
+        if closed < budget {
+            closed += 1;
+        } else {
+            hidden.push(app.id.clone());
+        }
+    }
+    hidden.extend(
+        apps.iter()
+            .filter(|app| !app.pinned && !app.windows.is_empty())
+            .skip(metrics.visible_running)
+            .map(|app| app.id.clone()),
+    );
+    hidden
+}
+
+/// The tiles the Dock actually paints, in row order: the pinned group in its
+/// own order, then the applications that were opened without a pin, then the
+/// recent applications. The folded closed pins are excluded, so a running tile
+/// is never displaced by an application waiting in the overflow drawer.
 pub(crate) fn dock_display_apps<'a>(
     apps: &'a [DockApp],
     metrics: &crate::dock_motion::DockMetrics,
 ) -> Vec<&'a DockApp> {
-    apps.iter()
-        .filter(|app| app.pinned)
-        .take(metrics.visible_pinned)
+    pinned_row(apps, metrics.visible_pinned)
+        .into_iter()
         .chain(
             apps.iter()
                 .filter(|app| !app.pinned && !app.windows.is_empty())
@@ -2298,12 +4230,26 @@ fn app_identifiers(id: &str) -> Vec<String> {
 }
 
 fn window_matches_app(window: &clarion_ipc::Window, app: &DesktopApp) -> bool {
-    window_matches_app_id(window, &app.id)
+    if window_matches_app_id(window, &app.id) {
+        return true;
+    }
+    // Electron, KDE and other toolkits report their own WM class instead of
+    // the desktop file id; the desktop entry names it in `StartupWMClass`.
+    app.startup_wm_class.as_deref().is_some_and(|wm_class| {
+        !wm_class.is_empty() && {
+            let app_ids = app_identifiers(wm_class);
+            matches_window_identifiers(window, &app_ids)
+        }
+    })
 }
 
 fn window_matches_app_id(window: &clarion_ipc::Window, id: &str) -> bool {
-    let window_ids = window_identifiers(window);
     let app_ids = app_identifiers(id);
+    matches_window_identifiers(window, &app_ids)
+}
+
+fn matches_window_identifiers(window: &clarion_ipc::Window, app_ids: &[String]) -> bool {
+    let window_ids = window_identifiers(window);
     window_ids
         .iter()
         .any(|window_id| app_ids.iter().any(|app_id| app_id == window_id))
@@ -2428,6 +4374,9 @@ fn themed_dock_icons() -> &'static HashMap<&'static str, std::path::PathBuf> {
 mod dock_preferences_tests;
 
 #[cfg(test)]
+mod power_profile_tests;
+
+#[cfg(test)]
 mod notification_lifecycle_tests {
     use ::core::prelude::v1::test;
 
@@ -2437,11 +4386,13 @@ mod notification_lifecycle_tests {
         services::Notification {
             id,
             app: "Notification fixture".into(),
+            icon: None,
             title: "通知标题".into(),
             body: "通知正文".into(),
             actions: Vec::new(),
             created_at: u64::from(id),
             unread: true,
+            pinned: false,
         }
     }
 
@@ -2486,6 +4437,56 @@ mod notification_lifecycle_tests {
 }
 
 #[cfg(test)]
+mod tray_lifecycle_tests {
+    use ::core::prelude::v1::test;
+
+    use super::*;
+
+    fn tray_item(id: &str) -> services::TrayItem {
+        services::TrayItem {
+            id: id.into(),
+            owner: ":1.42".into(),
+            path: "/StatusNotifierItem".into(),
+            title: "Tray fixture".into(),
+            icon_name: String::new(),
+            icon_png: None,
+            status: "Active".into(),
+            menu_path: Some("/Menu".into()),
+            item_is_menu: true,
+        }
+    }
+
+    #[gpui::test]
+    fn a_tray_popup_closes_immediately_when_its_owner_exits(cx: &mut TestAppContext) {
+        let host = cx.update(|cx| testing::test_host(cx, AppCatalog::default(), HashMap::new()));
+        host.update(cx, |host, _| {
+            host.tray = Arc::new(vec![tray_item("fixture")])
+        });
+        let popup = cx.update(|cx| testing::open_panel(&host, Panel::Tray("fixture".into()), cx));
+        host.read_with(cx, |host, _| {
+            assert_eq!(host.panel, Some(Panel::Tray("fixture".into())));
+        });
+
+        // The application exited from its own menu: its StatusNotifierItem is
+        // gone, so the popup anchored to that icon must go with it.
+        host.update(cx, |host, cx| {
+            host.service_event(services::Event::Tray(Vec::new()), cx)
+        });
+        host.read_with(cx, |host, _| {
+            assert!(host.panel.is_none());
+            assert!(host.tray.is_empty());
+            assert!(host.tray_menu.is_empty());
+            assert!(host.expanded_menus.is_empty());
+        });
+        cx.run_until_parked();
+        assert!(
+            popup.update(cx, |_, _, _| ()).is_err(),
+            "the tray surface is removed instead of lingering for a fade"
+        );
+    }
+}
+
+#[cfg(test)]
 mod error_banner_tests {
     use ::core::prelude::v1::test;
 
@@ -2521,3 +4522,113 @@ mod error_banner_tests {
     }
 }
 
+#[cfg(test)]
+mod preferences_placement_tests {
+    use ::core::prelude::v1::test;
+
+    use super::*;
+
+    fn preferences_window(
+        floating: bool,
+        size: (i32, i32),
+        pos: Option<(f64, f64)>,
+    ) -> clarion_ipc::Window {
+        clarion_ipc::Window {
+            id: 7,
+            title: Some("桌面与程序坞".into()),
+            app_id: Some("io.github.clarion.DesktopPreferences".into()),
+            pid: Some(std::process::id() as i32),
+            gtk_app_menu: None,
+            app_menu: None,
+            workspace_id: Some(1),
+            is_focused: true,
+            is_minimized: false,
+            is_floating: floating,
+            is_urgent: false,
+            focus_timestamp: None,
+            layout: clarion_ipc::WindowLayout {
+                pos_in_scrolling_layout: None,
+                tile_size: (f64::from(size.0), f64::from(size.1)),
+                window_size: size,
+                tile_pos_in_workspace_view: pos,
+                window_offset_in_tile: (0., 0.),
+            },
+        }
+    }
+
+    #[test]
+    fn a_window_already_centred_by_the_compositor_is_left_alone() {
+        let centre = (640., 280.);
+        for pos in [(640., 264.), (640., 280.), (628., 296.)] {
+            assert!(
+                preferences_window_is_placed(
+                    &preferences_window(true, (640, 520), Some(pos)),
+                    centre,
+                    (640, 520),
+                ),
+                "{pos:?} is already centred"
+            );
+        }
+    }
+
+    #[test]
+    fn a_tiled_or_off_centre_window_is_placed_explicitly() {
+        let centre = (640., 280.);
+        for (floating, size, pos) in [
+            (true, (640, 520), None),
+            (false, (640, 520), Some((640., 280.))),
+            (true, (2183, 1296), Some((189., 42.))),
+            (true, (640, 520), Some((640., 480.))),
+            (true, (640, 520), Some((0., 200.))),
+        ] {
+            assert!(
+                !preferences_window_is_placed(
+                    &preferences_window(floating, size, pos),
+                    centre,
+                    (640, 520),
+                ),
+                "{floating} {size:?} {pos:?} still needs placing"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod surface_backdrop_tests {
+    use ::core::prelude::v1::test;
+
+    use super::*;
+
+    fn options(namespace: &'static str) -> WindowOptions {
+        window_options(
+            namespace,
+            None,
+            Bounds::new(point(px(0.), px(0.)), size(px(1280.), px(32.))),
+            false,
+            LayerShellAnchor {
+                top: true,
+                left: true,
+                right: true,
+                ..Default::default()
+            },
+            32,
+            LayerShellKeyboardInteractivity::None,
+            LayerShellMargins::default(),
+            LayerShellLayer::Top,
+        )
+    }
+
+    #[test]
+    fn the_bar_keeps_the_compositor_frost() {
+        assert_eq!(
+            options("clarion-shell").window_background,
+            WindowBackgroundAppearance::Blurred,
+            "the bar is created frosted; only the clear preference drops it at render time"
+        );
+        assert_eq!(
+            options("clarion-panel").window_background,
+            WindowBackgroundAppearance::Blurred,
+            "popups keep their compositor frost"
+        );
+    }
+}

@@ -15,7 +15,9 @@ use crate::render_helpers::primary_gpu_texture::PrimaryGpuTextureRenderElement;
 use crate::render_helpers::solid_color::SolidColorRenderElement;
 use crate::ui::exit_confirm_dialog::ExitConfirmDialogRenderElement;
 use crate::ui::mru::WindowMruUiRenderElement;
+use crate::ui::stage_manager::StageRailRenderElement;
 use crate::ui::screenshot_ui::ScreenshotUiRenderElement;
+use crate::window::mapped::WindowCastRenderElements;
 
 pub(super) fn scale_relocate_crop<E: Element>(
     elem: E,
@@ -44,6 +46,13 @@ clarion_render_elements! {
 }
 
 clarion_render_elements! {
+    WindowImageCopyCaptureRenderElement<R> => {
+        Window = WindowCastRenderElements<R>,
+        Pointer = RelocateRenderElement<PointerRenderElements<R>>,
+    }
+}
+
+clarion_render_elements! {
     OutputRenderElements<R> => {
         Monitor = MonitorRenderElement<R>,
         RescaledTile = RescaleRenderElement<TileRenderElement<R>>,
@@ -59,6 +68,7 @@ clarion_render_elements! {
         SolidColor = SolidColorRenderElement,
         ScreenshotUi = ScreenshotUiRenderElement,
         WindowMruUi = WindowMruUiRenderElement<R>,
+        StageRail = StageRailRenderElement<R>,
         ExitConfirmDialog = ExitConfirmDialogRenderElement,
         Texture = PrimaryGpuTextureRenderElement,
         // Used for the CPU-rendered panels.

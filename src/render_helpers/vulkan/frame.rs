@@ -19,13 +19,15 @@ use crate::render_helpers::particles::ParticleVertex;
 
 const MAX_IDLE_SCRATCH_IMAGES: usize = 64;
 const BASE_IDLE_SCRATCH_BYTES: u64 = 256 * 1024 * 1024;
-const MAX_IDLE_SCRATCH_BYTES: u64 = 512 * 1024 * 1024;
+// Scaling this ceiling with the heap made an 8 GB card reserve 512 MiB of idle
+// scratch (measured 500.9 MiB held with no idle frame in sight) while
+// applications were already short of memory. Two window-sized conversions fit in
+// 256 MiB, the rest is discarded as the pool recycles; six 4K HDR windows trade
+// that reuse away deliberately.
+const MAX_IDLE_SCRATCH_BYTES: u64 = BASE_IDLE_SCRATCH_BYTES;
 
-fn color_scratch_budget(local_heap_bytes: u64) -> u64 {
-    // Six 4K FP16 window conversions exceed 256 MiB even without decorations.
-    // Retain their working set on larger devices instead of allocating and
-    // backing new images on every submission. Do not reserve memory up front.
-    (local_heap_bytes / 8).clamp(BASE_IDLE_SCRATCH_BYTES, MAX_IDLE_SCRATCH_BYTES)
+fn color_scratch_budget(_local_heap_bytes: u64) -> u64 {
+    (BASE_IDLE_SCRATCH_BYTES).clamp(BASE_IDLE_SCRATCH_BYTES, MAX_IDLE_SCRATCH_BYTES)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,9 +70,106 @@ impl ScratchPool {
         self.entries.len()
     }
 
+    /// Bytes this pool currently keeps idle for reuse.
+    pub(super) fn bytes(&self) -> u64 {
+        self.entries
+            .iter()
+            .map(|entry| scratch_bytes(&entry.texture))
+            .sum()
+    }
+
+    /// Drop the oldest entries until at most `keep_bytes` stay pooled. A surface
+    /// that is no longer redrawn does not need its full-size scratch working set
+    /// resident, and the oldest entry is the least likely to be reused next.
+    pub(super) fn trim_to(&mut self, keep_bytes: u64) -> u64 {
+        let before = self.bytes();
+        let mut bytes = before;
+        while bytes > keep_bytes {
+            let Some(entry) = self.entries.first() else {
+                break;
+            };
+            bytes -= scratch_bytes(&entry.texture);
+            self.entries.remove(0);
+        }
+        before - bytes
+    }
+
     #[cfg(test)]
     fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+}
+
+/// Counts per-frame colour conversions so an SDR session can be shown to convert
+/// (or bypass) every element. Only prints when `CLARION_COLOR_TRACE` is set.
+pub(super) mod color_trace {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static BYPASSED: AtomicU64 = AtomicU64::new(0);
+    static CONVERTED: AtomicU64 = AtomicU64::new(0);
+    static ALPHA: AtomicU64 = AtomicU64::new(0);
+    static HDR: AtomicU64 = AtomicU64::new(0);
+    static BYTES: AtomicU64 = AtomicU64::new(0);
+    static LAST: AtomicU64 = AtomicU64::new(0);
+
+    fn enabled() -> bool {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ENABLED.get_or_init(|| std::env::var_os("CLARION_COLOR_TRACE").is_some())
+    }
+
+    /// Prints each distinct source description once, so a conversion that keeps
+    /// happening can be explained from the field that blocks the identity path.
+    pub(super) fn sample(key: String) {
+        if !enabled() {
+            return;
+        }
+        static SEEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+            std::sync::OnceLock::new();
+        let seen = SEEN.get_or_init(Default::default);
+        let mut seen = seen.lock().unwrap();
+        if seen.len() >= 24 || !seen.insert(key.clone()) {
+            return;
+        }
+        tracing::debug!("colour source: {key}");
+    }
+
+    pub(super) fn note(bypassed: bool, has_alpha: bool, hdr: bool, bytes: u64) {
+        let _ = Ordering::Relaxed;
+        if bypassed {
+            BYPASSED.fetch_add(1, Ordering::Relaxed);
+        } else {
+            CONVERTED.fetch_add(1, Ordering::Relaxed);
+            if has_alpha {
+                ALPHA.fetch_add(1, Ordering::Relaxed);
+            }
+            if hdr {
+                HDR.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        BYTES.fetch_add(bytes, Ordering::Relaxed);
+        if !enabled() {
+            return;
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let last = LAST.load(Ordering::Relaxed);
+        if now.saturating_sub(last) < 5000
+            || LAST
+                .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_err()
+        {
+            return;
+        }
+        tracing::debug!(
+            "colour: bypassed {} converted {} (alpha {}, hdr {}), {:.1} MiB converted",
+            BYPASSED.swap(0, Ordering::Relaxed),
+            CONVERTED.swap(0, Ordering::Relaxed),
+            ALPHA.swap(0, Ordering::Relaxed),
+            HDR.swap(0, Ordering::Relaxed),
+            BYTES.swap(0, Ordering::Relaxed) as f64 / (1024.0 * 1024.0),
+        );
     }
 }
 
@@ -85,6 +184,17 @@ pub(super) struct ColorScratchPool {
 }
 
 impl ColorScratchPool {
+    /// Bytes held by the colour-conversion pool, reported by `CLARION_VRAM_REPORT`.
+    pub(super) fn bytes(&self) -> u64 {
+        self.textures.lock().unwrap().bytes()
+    }
+
+    /// Release idle colour-conversion targets. They are sized to the element they
+    /// convert, so an idle pool keeps entire windows of FP16 resident.
+    pub(super) fn trim_to(&self, keep_bytes: u64) -> u64 {
+        self.textures.lock().unwrap().trim_to(keep_bytes)
+    }
+
     pub(super) fn new(
         context: &Arc<VulkanContext>,
         textures: Arc<std::sync::Mutex<ScratchPool>>,
@@ -190,6 +300,8 @@ enum Draw {
     Clip(Option<vk::Rect2D>),
     Capture(VulkanTexture, CaptureRegion),
     Quad(VulkanTexture, QuadPushConstants, bool),
+    /// Quad multiplied by the per-pixel alpha of the second texture.
+    QuadMasked(VulkanTexture, VulkanTexture, QuadPushConstants, bool),
     Border(BorderPushConstants),
     Shadow(ShadowPushConstants),
     Blur(VulkanTexture, BlurPushConstants),
@@ -351,16 +463,40 @@ impl<'frame> VulkanFrame<'frame> {
                 | crate::color::RenderingIntent::AbsoluteNoAdaptation
         ) && self.color_scene.reference_luminance
             != self.color_output_reference;
+        let source_format = vk::Format::from_raw(source.format as i32);
         let encoding_matches = !absolute_needs_normalization
             && (super::color::encoding_matches(source.color, self.color_scene)
                 || super::color::opaque_sdr_scene_identity(
                     source.color,
                     self.color_scene,
-                    vk::Format::from_raw(source.format as i32),
+                    source_format,
                     source.has_alpha,
                 ));
         #[cfg(test)]
         let encoding_matches = encoding_matches && !self.force_scene_color_transform_for_test;
+        if !encoding_matches {
+            color_trace::sample(format!(
+                "fmt={:?} intent={:?} alpha={} primaries={:?} transfer={:?} min={} scale={} ref={} max={} scene_ref={} scene_max={} scene_min={}",
+                source_format,
+                source.color.intent,
+                source.has_alpha,
+                source.color.description.primaries,
+                source.color.description.transfer,
+                source.color.description.min_luminance,
+                source.color.description.linear_scale,
+                source.color.description.reference_luminance,
+                source.color.description.max_luminance,
+                self.color_scene.reference_luminance,
+                self.color_scene.max_luminance,
+                self.color_scene.min_luminance,
+            ));
+        }
+        color_trace::note(
+            encoding_matches,
+            source.has_alpha,
+            source.color.description.transfer != crate::color::TransferFunction::Srgb,
+            scratch_bytes(source),
+        );
         if encoding_matches {
             return Ok(source.clone());
         }
@@ -561,6 +697,9 @@ impl<'frame> VulkanFrame<'frame> {
         let used = self.draws.iter().any(|draw| match draw {
             Draw::Quad(t, ..) | Draw::Blur(t, ..) | Draw::Capture(t, ..) | Draw::Mesh(t, ..) => {
                 t.image() == texture.image()
+            }
+            Draw::QuadMasked(t, mask, ..) => {
+                t.image() == texture.image() || mask.image() == texture.image()
             }
             Draw::Custom(draw, _) => draw.textures.iter().any(|t| t.image() == texture.image()),
             Draw::TexturePass(source, target, _, _) => {
@@ -890,10 +1029,11 @@ impl<'frame> VulkanFrame<'frame> {
                 clip: Default::default(),
                 noise: 0.,
                 saturation: 1.,
-                target_size: [self.width as f32, self.height as f32],
+                mask_translate: [0.; 2],
                 bg_color: [0.; 4],
                 fade_cutoff: [0.; 2],
                 hdr_transfer: 0.,
+                mask_linear: [0.; 4],
             },
             true,
         ));
@@ -915,10 +1055,11 @@ impl<'frame> VulkanFrame<'frame> {
                 clip: Default::default(),
                 noise: 0.,
                 saturation: 1.,
-                target_size: [self.width as f32, self.height as f32],
+                mask_translate: [0.; 2],
                 bg_color: [0.; 4],
                 fade_cutoff: [0.; 2],
                 hdr_transfer: 1.,
+                mask_linear: [0.; 4],
             },
             // This is a pixel-for-pixel transfer. Filtering across a damage
             // edge would mix freshly composed SDR with retained PQ pixels.
@@ -1042,6 +1183,29 @@ impl<'frame> VulkanFrame<'frame> {
         let texture = self.color_texture(texture)?;
         self.check_texture(&texture)?;
         self.draws.push(Draw::Quad(texture, pc, linear));
+        Ok(())
+    }
+
+    /// Draw a quad whose output is multiplied by the alpha of `mask`.
+    /// The mask is the surface's own buffer, sampled without color conversion.
+    pub(super) fn draw_quad_masked(
+        &mut self,
+        texture: &VulkanTexture,
+        mask: &VulkanTexture,
+        pc: QuadPushConstants,
+        linear: bool,
+    ) -> Result<(), vk::Result> {
+        let texture = self.color_texture(texture)?;
+        self.check_texture(&texture)?;
+        self.check_texture(mask)?;
+        // YCbCr descriptors use an immutable-sampler layout that is not
+        // compatible with the mask set; those windows are opaque in practice.
+        if mask.inner.yuv_pipeline.is_some() || texture.inner.yuv_pipeline.is_some() {
+            self.draws.push(Draw::Quad(texture, pc, linear));
+        } else {
+            self.draws
+                .push(Draw::QuadMasked(texture, mask.clone(), pc, linear));
+        }
         Ok(())
     }
     pub fn draw_border(
@@ -1265,6 +1429,14 @@ impl<'frame> VulkanFrame<'frame> {
                 {
                     textures.push(texture);
                 }
+                Draw::QuadMasked(texture, mask, ..) => {
+                    if texture.inner.external {
+                        textures.push(texture);
+                    }
+                    if mask.inner.external {
+                        textures.push(mask);
+                    }
+                }
                 Draw::TexturePass(source, _, _, _) if source.inner.external => {
                     textures.push(source)
                 }
@@ -1288,6 +1460,7 @@ impl<'frame> VulkanFrame<'frame> {
                 Draw::Quad(source, ..) | Draw::Blur(source, ..) | Draw::Mesh(source, ..) => {
                     (source, self.target_format)
                 }
+                Draw::QuadMasked(source, ..) => (source, self.target_format),
                 Draw::TexturePass(source, target, ..) => {
                     (source, vk::Format::from_raw(target.format as i32))
                 }
@@ -1355,6 +1528,7 @@ impl<'frame> VulkanFrame<'frame> {
         let mut texture_images = HashSet::new();
         let mut capture_images = HashSet::new();
         let mut descriptors = Vec::with_capacity(self.draws.len());
+        let mut mask_descriptors = Vec::with_capacity(self.draws.len());
         for draw in &self.draws {
             match draw {
                 Draw::Quad(t, _, _)
@@ -1371,19 +1545,37 @@ impl<'frame> VulkanFrame<'frame> {
                                     .is_none_or(|s| s.image() != t.image()),
                         )?,
                     ));
+                    mask_descriptors.push(None);
                     if texture_images.insert(t.image()) {
                         textures.push(t);
+                    }
+                }
+                Draw::QuadMasked(t, mask, _, linear) => {
+                    descriptors.push(Some(
+                        self.pipeline_mgr
+                            .get_or_create_texture_descriptor_set(t, *linear)?,
+                    ));
+                    mask_descriptors.push(Some(
+                        self.pipeline_mgr
+                            .get_or_create_texture_descriptor_set(mask, true)?,
+                    ));
+                    for texture in [t, mask] {
+                        if texture_images.insert(texture.image()) {
+                            textures.push(texture);
+                        }
                     }
                 }
                 Draw::Capture(t, _) => {
                     capture_images.insert(t.image());
                     descriptors.push(None);
+                    mask_descriptors.push(None);
                     if texture_images.insert(t.image()) {
                         textures.push(t);
                     }
                 }
                 Draw::Custom(draw, _) => {
                     descriptors.push(Some(draw.set));
+                    mask_descriptors.push(None);
                     for texture in &draw.textures {
                         if texture_images.insert(texture.image()) {
                             textures.push(texture);
@@ -1394,7 +1586,10 @@ impl<'frame> VulkanFrame<'frame> {
                 | Draw::Border(_)
                 | Draw::Particles(..)
                 | Draw::Clear(..)
-                | Draw::Clip(_) => descriptors.push(None),
+                | Draw::Clip(_) => {
+                    descriptors.push(None);
+                    mask_descriptors.push(None);
+                }
             }
         }
         for draw in &self.draws {
@@ -1827,7 +2022,12 @@ impl<'frame> VulkanFrame<'frame> {
             let mut bindings = DrawBindings::default();
             let mut first_mesh_vertex = 0u32;
             let mut first_particle_vertex = 0u32;
-            for (draw, ds) in self.draws.iter().zip(descriptors) {
+            for ((draw, ds), ds_mask) in self
+                .draws
+                .iter()
+                .zip(descriptors)
+                .zip(mask_descriptors)
+            {
                 let (pipeline, layout, bytes) = match draw {
                     Draw::TexturePass(source, target, pc, region) => {
                         bindings = DrawBindings::default();
@@ -2238,6 +2438,35 @@ impl<'frame> VulkanFrame<'frame> {
                                 bytemuck::bytes_of(pc),
                             )
                         }
+                    }
+                    Draw::QuadMasked(_t, _mask, pc, _) => {
+                        let layout = self.pipeline_mgr.quad_masked_pipeline_layout;
+                        bindings.bind(
+                            device,
+                            self.command_buffer,
+                            pipes.quad_masked_pipeline,
+                            layout,
+                            ds,
+                        );
+                        if let Some(ds_mask) = ds_mask {
+                            device.cmd_bind_descriptor_sets(
+                                self.command_buffer,
+                                vk::PipelineBindPoint::GRAPHICS,
+                                layout,
+                                1,
+                                &[ds_mask],
+                                &[],
+                            );
+                        }
+                        device.cmd_push_constants(
+                            self.command_buffer,
+                            layout,
+                            vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+                            0,
+                            bytemuck::bytes_of(pc),
+                        );
+                        device.cmd_draw(self.command_buffer, 4, 1, 0, 0);
+                        continue;
                     }
                     Draw::Border(pc) => (
                         pipes.border_pipeline,
@@ -2714,6 +2943,10 @@ impl<'frame> VulkanFrame<'frame> {
             {
                 textures.push(texture.clone());
             }
+            if let Draw::QuadMasked(texture, mask, ..) = draw {
+                textures.push(texture.clone());
+                textures.push(mask.clone());
+            }
         }
         for draw in &self.draws {
             if let Draw::TexturePass(source, target, _, _) = draw {
@@ -3140,9 +3373,9 @@ mod tests {
             (0, 256 * mib),
             (1024 * mib, 256 * mib),
             (2048 * mib, 256 * mib),
-            (3072 * mib, 384 * mib),
-            (4096 * mib, 512 * mib),
-            (u64::MAX, 512 * mib),
+            (3072 * mib, 256 * mib),
+            (4096 * mib, 256 * mib),
+            (u64::MAX, 256 * mib),
         ] {
             assert_eq!(color_scratch_budget(heap), expected);
         }

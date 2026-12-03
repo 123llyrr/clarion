@@ -1,7 +1,7 @@
 use std::str::FromStr;
 
 use miette::miette;
-use smithay::input::keyboard::XkbConfig;
+use smithay::input::keyboard::{keysyms, Keysym, XkbConfig};
 use smithay::reexports::input;
 
 use crate::binds::Modifiers;
@@ -221,6 +221,8 @@ pub struct Touchpad {
     pub middle_emulation: bool,
     #[knuffel(child)]
     pub scroll_factor: Option<ScrollFactor>,
+    #[knuffel(child, unwrap(argument))]
+    pub pinch_sensitivity: Option<FloatOrInt<0, 100>>,
 }
 
 #[derive(knuffel::Decode, Debug, Default, Clone, PartialEq)]
@@ -413,7 +415,7 @@ impl FromStr for WarpMouseToFocusMode {
     }
 }
 
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+#[derive(Debug, PartialEq, Eq, Clone, Copy, Hash)]
 pub enum ModKey {
     Ctrl,
     Shift,
@@ -433,6 +435,23 @@ impl ModKey {
             ModKey::IsoLevel3Shift => Modifiers::ISO_LEVEL3_SHIFT,
             ModKey::IsoLevel5Shift => Modifiers::ISO_LEVEL5_SHIFT,
         }
+    }
+
+    /// Returns the modifier key for a keysym, if the keysym is a modifier key.
+    pub fn from_keysym(keysym: Keysym) -> Option<Self> {
+        match keysym.raw() {
+            keysyms::KEY_Control_L | keysyms::KEY_Control_R => Some(Self::Ctrl),
+            keysyms::KEY_Shift_L | keysyms::KEY_Shift_R => Some(Self::Shift),
+            keysyms::KEY_Alt_L | keysyms::KEY_Alt_R => Some(Self::Alt),
+            keysyms::KEY_Super_L | keysyms::KEY_Super_R => Some(Self::Super),
+            keysyms::KEY_ISO_Level3_Shift => Some(Self::IsoLevel3Shift),
+            keysyms::KEY_ISO_Level5_Shift => Some(Self::IsoLevel5Shift),
+            _ => None,
+        }
+    }
+
+    pub fn matches_keysym(self, keysym: Keysym) -> bool {
+        Self::from_keysym(keysym) == Some(self)
     }
 }
 

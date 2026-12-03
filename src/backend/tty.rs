@@ -19,7 +19,7 @@ use drm_ffi::drm_mode_modeinfo;
 use smithay::backend::allocator::dmabuf::{AsDmabuf, Dmabuf};
 use smithay::backend::allocator::format::FormatSet;
 use smithay::backend::allocator::gbm::{GbmAllocator, GbmBuffer, GbmBufferFlags, GbmDevice};
-use smithay::backend::allocator::{Format, Fourcc};
+use smithay::backend::allocator::{Buffer, Format, Fourcc};
 use smithay::backend::drm::compositor::{
     DrmCompositor, FrameFlags, PrimaryPlaneElement, PrimarySwapchainElement,
 };
@@ -31,7 +31,7 @@ use smithay::backend::renderer::element::RenderElementStates;
 use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::backend::renderer::multigpu::gbm::GbmGlesBackend;
 use smithay::backend::renderer::multigpu::{MultiFrame, MultiRenderer};
-use smithay::backend::renderer::{DebugFlags, ImportDma, RendererSuper};
+use smithay::backend::renderer::{DebugFlags, ImportDma, Renderer as _, RendererSuper};
 use smithay::backend::session::libseat::LibSeatSession;
 use smithay::backend::session::Session;
 use smithay::backend::udev::{self, UdevBackend};
@@ -113,6 +113,12 @@ pub struct Tty {
     pub(crate) update_output_config_on_resume: bool,
     // Whether the debug tinting is enabled.
     pub(crate) debug_tint: bool,
+    // Frames left before the renderer texture caches are swept again.
+    pub(crate) texture_cleanup_countdown: u32,
+    // When the last frame was actually submitted, for idle-only trimming.
+    pub(crate) last_submitted_at: Option<std::time::Instant>,
+    // Whether the idle scratch pool was already shrunk since the last submission.
+    pub(crate) scratch_trimmed: bool,
     pub(crate) ipc_outputs: Arc<Mutex<IpcOutputMap>>,
     /// Active native Vulkan hardware renderer for display compositing.
     pub(crate) native_renderer: Option<crate::render_helpers::vulkan::native::NativeRenderer>,
@@ -239,6 +245,20 @@ pub(crate) fn probe_vulkan_swapchain_target(
     let _texture = native
         .vulkan()
         .import_dmabuf_as_target(&dmabuf)
+        .inspect_err(|_| {
+            // Without this the caller only learns that *something* about the
+            // scanout buffer was rejected, and the output silently drops to the
+            // GLES fallback (which costs several milliseconds of CPU per frame).
+            warn!(
+                "scanout probe import rejected: {}x{} {:?} modifier {:#x} planes {} candidates {:?}",
+                width,
+                height,
+                format,
+                u64::from(dmabuf.format().modifier),
+                dmabuf.num_planes(),
+                modifiers,
+            );
+        })
         .context("Vulkan cannot import the scanout buffer as a render target")?;
     Ok(())
 }
@@ -757,8 +777,6 @@ pub(crate) struct ConnectorProperties<'a> {
     pub(crate) device: &'a DrmDevice,
     pub(crate) connector: connector::Handle,
     pub(crate) properties: Vec<(property::Info, property::RawValue)>,
-    pub(crate) has_change: bool,
-    pub(crate) requests: AtomicModeReq,
 }
 
 impl Tty {
@@ -933,14 +951,7 @@ impl Tty {
                     continue;
                 };
                 if let Err(err) = props.set_dpms(!blanked) {
-                    debug!("failed to set DPMS for {:?}: {err:?}", surface.name);
-                    continue;
-                }
-                if let Err(err) = props.commit() {
-                    warn!(
-                        "failed to commit the DPMS change for {:?}: {err:?}",
-                        surface.name
-                    );
+                    warn!("failed to set DPMS for {:?}: {err:?}", surface.name);
                 }
             }
         }
@@ -1038,6 +1049,9 @@ impl Tty {
             dmabuf_global: None,
             update_output_config_on_resume: false,
             debug_tint: false,
+            texture_cleanup_countdown: Self::TEXTURE_CLEANUP_FRAMES,
+            last_submitted_at: None,
+            scratch_trimmed: false,
             ipc_outputs: Arc::new(Mutex::new(HashMap::new())),
             native_renderer: None,
             requested_renderer,
@@ -1119,7 +1133,127 @@ impl Tty {
         Some(f(gles_renderer))
     }
 
+    /// Frames between renderer texture-cache sweeps.
+    ///
+    /// Smithay's GLES renderer keys imported dma-bufs by a weak handle but holds the
+    /// texture strongly, and only drops entries whose producer is gone inside
+    /// `cleanup()`. Clarion imports every buffer the Vulkan path refused into that
+    /// renderer (`import_dmabuf`'s fallback), so without a sweep a closed window's
+    /// buffer stays resident for the life of the compositor.
+    const TEXTURE_CLEANUP_FRAMES: u32 = 120;
+
+    fn sweep_renderer_textures(&mut self) {
+        if self.texture_cleanup_countdown > 0 {
+            self.texture_cleanup_countdown -= 1;
+            return;
+        }
+        self.texture_cleanup_countdown = Self::TEXTURE_CLEANUP_FRAMES;
+        // A live desktop submits frames continuously, so the idle-only trim below
+        // never runs: gate the pool on a byte budget instead, or it keeps whole
+        // window-sized colour-conversion targets resident forever.
+        const SCRATCH_BUDGET_BYTES: u64 = 256 * 1024 * 1024;
+        if let Some(native) = self.native_renderer.as_mut() {
+            let held = native.scratch_bytes();
+            if held > SCRATCH_BUDGET_BYTES {
+                let freed = native.trim_scratch_pool(SCRATCH_BUDGET_BYTES);
+                if freed > 0 {
+                    debug!(
+                        "scratch over budget ({:.1} MiB held): released {:.1} MiB",
+                        held as f64 / (1024.0 * 1024.0),
+                        freed as f64 / (1024.0 * 1024.0)
+                    );
+                }
+            }
+        }
+        // The import caches only prune themselves when a new buffer arrives, so
+        // the sweep prunes them too: closed applications hand their imported
+        // images back without waiting for the next window.
+        if let Some(native) = self.native_renderer.as_mut() {
+            native.prune_import_caches();
+        }
+        if std::env::var_os("CLARION_VRAM_REPORT").is_some() {
+            let (count, bytes, own, largest) = crate::render_helpers::vulkan::live_texture_report();
+            let largest = largest
+                .iter()
+                .map(|(w, h, bpp, size)| {
+                    format!("{w}x{h}x{bpp}={:.1}", *size as f64 / (1024.0 * 1024.0))
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            let scratch = self
+                .native_renderer
+                .as_ref()
+                .map_or(0, |native| native.scratch_bytes());
+            let color_scratch = self
+                .native_renderer
+                .as_ref()
+                .map_or(0, |native| native.color_scratch_bytes());
+            debug!(
+                "vram: {count} live textures, {:.1} MiB (own {:.1}, scratch {:.1}, colour {:.1}), largest=[{largest}] MiB",
+                bytes as f64 / (1024.0 * 1024.0),
+                own as f64 / (1024.0 * 1024.0),
+                scratch as f64 / (1024.0 * 1024.0),
+                color_scratch as f64 / (1024.0 * 1024.0)
+            );
+        }
+        // The scratch pool keeps a full working set while frames flow; once the
+        // session stops redrawing, that set is dead weight.
+        const IDLE_SCRATCH_KEEP_BYTES: u64 = 64 * 1024 * 1024;
+        // Below one window-sized conversion target, so nothing large survives idle.
+        const IDLE_COLOR_SCRATCH_KEEP_BYTES: u64 = 16 * 1024 * 1024;
+        const IDLE_SCRATCH_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
+        if !self.scratch_trimmed
+            && self
+                .last_submitted_at
+                .is_some_and(|last| last.elapsed() >= IDLE_SCRATCH_AFTER)
+        {
+            if let Some(native) = self.native_renderer.as_mut() {
+                let freed = native.trim_scratch_pool(IDLE_SCRATCH_KEEP_BYTES);
+                if freed > 0 {
+                    debug!(
+                        "idle: released {:.1} MiB of scratch textures",
+                        freed as f64 / (1024.0 * 1024.0)
+                    );
+                }
+                // Colour-conversion targets are sized to the element they convert
+                // (a whole window plus shadow margins in FP16), so they are the
+                // largest thing an idle session keeps resident.
+                let freed_color = native.trim_color_scratch_pool(IDLE_COLOR_SCRATCH_KEEP_BYTES);
+                if freed_color > 0 {
+                    debug!(
+                        "idle: released {:.1} MiB of colour conversion targets",
+                        freed_color as f64 / (1024.0 * 1024.0)
+                    );
+                }
+            }
+            self.scratch_trimmed = true;
+        }
+        let Ok(mut renderer) = self.gpu_manager.single_renderer(&self.primary_render_node) else {
+            return;
+        };
+        let Some(gles_renderer) = renderer.as_gles_renderer() else {
+            return;
+        };
+        if let Err(err) = gles_renderer.cleanup_texture_cache() {
+            warn!("error sweeping the GLES texture cache: {err:?}");
+        }
+    }
+
     pub(crate) fn render(
+        &mut self,
+        port: &mut impl crate::frame_pipeline::FramePort,
+        output: &Output,
+        target_presentation_time: Duration,
+    ) -> RenderResult {
+        let result = self.render_frame(port, output, target_presentation_time);
+        if matches!(result, RenderResult::Submitted) {
+            self.last_submitted_at = Some(std::time::Instant::now());
+            self.scratch_trimmed = false;
+        }
+        result
+    }
+
+    fn render_frame(
         &mut self,
         port: &mut impl crate::frame_pipeline::FramePort,
         output: &Output,
@@ -1127,6 +1261,7 @@ impl Tty {
     ) -> RenderResult {
         let span = clarion_tracy_span!("Tty::render");
         let _latency = crate::utils::latency::Span::new(crate::utils::latency::Operation::Render);
+        self.sweep_renderer_textures();
 
         let rv = RenderResult::Skipped;
 
@@ -1745,7 +1880,11 @@ impl Tty {
                     // modifier set, so fall through to the GLES importer below instead of
                     // failing the whole import and killing the client with a protocol
                     // error.
-                    debug!("error importing dmabuf in Vulkan: {err:?}; falling back to GLES");
+                    debug!(
+                        "error importing dmabuf in Vulkan: {err:?}; falling back to GLES (format {:?}, modifier {:#x})",
+                        dmabuf.format().code,
+                        u64::from(dmabuf.format().modifier),
+                    );
                 }
             }
         }
@@ -2704,8 +2843,6 @@ impl<'a> ConnectorProperties<'a> {
             device,
             connector,
             properties,
-            has_change: false,
-            requests: AtomicModeReq::new(),
         })
     }
 
@@ -2758,24 +2895,16 @@ impl<'a> ConnectorProperties<'a> {
             .position(|entry| entry.name() == want)
             .context("DPMS property has no On/Off value")?;
         if current.map(|entry| entry.value()) != Some(raws[index]) {
-            self.requests.add_raw_property(
-                self.connector.into(),
-                info.handle(),
-                property::Value::Enum(Some(&enums[index])).into(),
-            );
-            self.has_change = true;
+            // DPMS is a legacy connector property: some drivers mark it as
+            // non-atomic, so an atomic commit with only this property is
+            // rejected with EINVAL. The legacy object-property ioctl works on
+            // both atomic and legacy drivers.
+            self.device
+                .set_property(self.connector, info.handle(), raws[index])
+                .with_context(|| {
+                    format!("failed to set DPMS for connector {:?}", self.connector)
+                })?;
         }
-        Ok(())
-    }
-
-    pub(crate) fn commit(&mut self) -> anyhow::Result<()> {
-        if self.has_change {
-            self.device.atomic_commit(
-                AtomicCommitFlags::ALLOW_MODESET,
-                std::mem::take(&mut self.requests),
-            )?;
-        }
-
         Ok(())
     }
 }

@@ -33,6 +33,23 @@ For this reason, most of the default keys use the `Mod` modifier.
 
 You can customize the `Mod` key [in the `input` section of the config](./Configuration:-Input.md#mod-key-mod-key-nested).
 
+You can also bind a modifier key itself, with or without other modifiers held:
+
+```kdl
+binds {
+    // Trigger when Alt is pressed alone.
+    Alt { spawn "some-script.sh"; }
+
+    // Trigger on Mod+Shift.
+    Mod+Shift { spawn "another-script.sh"; }
+}
+```
+
+A modifier can be spelled either by its modifier name (`Alt`) or by its keysym (`Alt_L`).
+Binding both forms together is a configuration conflict.
+
+Binds made only of generic modifiers are press-order-independent: `Ctrl+Alt` and `Alt+Ctrl` are the same bind and conflict if both are written.
+
 > [!TIP]
 > To find an XKB name for a particular key, you may use a program like [`wev`](https://git.sr.ht/~sircmpwn/wev).
 > Open it from a terminal and press the key that you want to detect.
@@ -74,6 +91,62 @@ binds {
 ```
 
 This is mostly useful for the scroll bindings.
+
+Keyboard binds can run their action while also forwarding the key to the focused client:
+
+```kdl
+binds {
+    Mod+Shift+S pass-through=true { spawn "some-script.sh"; }
+}
+```
+
+This is supported for keyboard binds only.
+Pass-through binds still follow `repeat`: holding the key repeats both the action and the key seen by the focused client.
+
+### Press and Release Actions
+
+By default, a bind runs its action when the key is pressed.
+You can also run an action when the key is released, or run different actions for press and release:
+
+```kdl
+binds {
+    // Runs when the key is released.
+    Mod+Shift {
+        release { spawn "some-script.sh"; }
+    }
+
+    // Runs one action on press, and another on release.
+    Mod+T {
+        press { spawn "alacritty"; }
+        release { spawn "some-script.sh"; }
+    }
+}
+```
+
+A bind with only a `release` section is *release-only*.
+Keyboard release-only binds pass through to the focused client by default, so bindings like `Ctrl+Alt` do not break application shortcuts.
+Set `pass-through=false` to intercept the key instead:
+
+```kdl
+binds {
+    Mod+Shift pass-through=false {
+        release { spawn "some-script.sh"; }
+    }
+}
+```
+
+Binds with a release action do not repeat by default.
+For press-only and press+release binds, `repeat` applies to the press action.
+For release-only binds, `repeat=true` is rejected.
+
+The cooldown applies to the press action for press and press+release binds, and to the release action for release-only binds.
+Release actions are not supported for scroll binds.
+
+The press action and the release action do not need the same modifiers held at release time: the release action runs if the bind matched when the key was pressed.
+
+A release-only bind is cancelled if any other key, mouse button, scroll, or touch input arrives before its release.
+This keeps a tap of a modifier chord from firing after the user starts typing or clicking.
+A press+release bind always runs its release action once its press action ran.
 
 ### Scroll Bindings
 
@@ -178,6 +251,39 @@ binds {
     Mod+Shift+W { toggle-window-wobble; }
     Mod+Shift+C { toggle-workspace-cube; }
     Mod+Shift+G { toggle-window-glide; }
+}
+```
+
+#### `toggle-touchpad`
+
+Toggle the touchpad on or off at runtime.
+
+This is combined with the `input { touchpad { off; } }` setting: both must allow the
+touchpad for it to send events. The toggle resets when Clarion restarts and applies to
+newly hot-plugged touchpads.
+
+```kdl
+binds {
+    Mod+F9 { toggle-touchpad; }
+}
+```
+
+The state is also reported over the IPC event stream as `TouchpadToggled`.
+
+#### `restore-window`
+
+Restore and focus a minimized window.
+
+With no arguments, restores the most recently minimized window in the active
+output's current workspace. Use `id=` to restore a specific window, or
+`output=` to choose the output whose most recently minimized window is restored.
+When `id` is given, the window returns to its original workspace.
+
+```kdl
+binds {
+    Mod+Shift+M { restore-window; }
+    Mod+Shift+1 { restore-window id=42; }
+    Mod+Shift+2 { restore-window output="DP-1"; }
 }
 ```
 

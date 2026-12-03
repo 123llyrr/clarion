@@ -539,6 +539,9 @@ impl DmabufImporter {
 
         let mut gpu = TextureGpu::empty(self.ctx.clone());
         gpu.external = true;
+        gpu.width = width;
+        gpu.height = height;
+        gpu.bytes_per_pixel = super::bytes_per_pixel(format);
         gpu.current_layout.set(vk::ImageLayout::GENERAL);
         gpu.usage = usage;
         let device = &self.ctx.device;
@@ -624,6 +627,8 @@ impl DmabufImporter {
         } else {
             gpu.create_views(format, has_alpha, usage)?;
         }
+        let inner = Arc::new(gpu);
+        super::register_texture(&inner);
         Ok(VulkanTexture {
             width,
             height,
@@ -632,7 +637,7 @@ impl DmabufImporter {
             // GLES imports keep the same flag; GL clients submit Y_INVERTED
             // DMA-BUFs that must be drawn flipped to appear upright.
             y_inverted: dmabuf.y_inverted(),
-            inner: Arc::new(gpu),
+            inner,
             client_buffer: None,
             color: Default::default(),
         })

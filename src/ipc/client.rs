@@ -570,6 +570,9 @@ pub fn handle_msg(mut msg: Msg, json: bool) -> anyhow::Result<()> {
                     Event::OverviewOpenedOrClosed { is_open: opened } => {
                         println!("Overview toggled: {opened}");
                     }
+                    Event::StageManagerChanged { on } => {
+                        println!("Stage Manager toggled: {on}");
+                    }
                     Event::ConfigLoaded { failed } => {
                         let status = if failed {
                             "with an error"
@@ -607,6 +610,9 @@ pub fn handle_msg(mut msg: Msg, json: bool) -> anyhow::Result<()> {
                     }
                     Event::CastStopped { stream_id } => {
                         println!("Cast stopped: stream id {stream_id}");
+                    }
+                    Event::TouchpadToggled { on } => {
+                        println!("Touchpad enabled: {on}");
                     }
                 }
             }
@@ -881,6 +887,8 @@ fn print_cast(cast: &Cast) {
     let kind = match cast.kind {
         CastKind::PipeWire => "PipeWire",
         CastKind::WlrScreencopy => "wlr-screencopy",
+        CastKind::ExtImageCopyCapture => "ext-image-copy-capture",
+        CastKind::ExtImageCopyCaptureCursor => "ext-image-copy-capture-cursor",
     };
     println!("  Kind: {kind}");
 

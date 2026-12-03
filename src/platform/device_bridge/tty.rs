@@ -1054,7 +1054,17 @@ impl Tty {
                 Some(device.gbm.clone()),
             )
         };
-        let swapchain_allocator = if use_native_renderer {
+        // A scanout buffer for an output on another GPU has to satisfy *that*
+        // GPU's format contract. Asking the primary (renderer) GPU's GBM for a
+        // LINEAR buffer here returns DRM_FORMAT_MOD_INVALID, which Vulkan cannot
+        // import, so such an output dropped to the GLES fallback and paid several
+        // milliseconds of CPU per frame (measured 9.76 ms/frame, 57% late
+        // presentations on an Intel-driven eDP panel). Allocating on the display's
+        // own device keeps the output on the native path (0.45 ms/frame, 2.7%
+        // late). `CLARION_CROSS_GPU_SCANOUT=primary` restores the old behaviour.
+        let output_allocator_scanout = cross_gpu
+            && std::env::var("CLARION_CROSS_GPU_SCANOUT").as_deref() != Ok("primary");
+        let swapchain_allocator = if use_native_renderer && !output_allocator_scanout {
             primary_allocator
                 .clone()
                 .expect("native output must have a primary GPU allocator")
@@ -1065,9 +1075,14 @@ impl Tty {
             create_compositor(device, surface, render_formats.clone(), swapchain_allocator);
         let vulkan_probe_error = if cross_gpu && use_native_renderer {
             res.as_ref().ok().and_then(|compositor| {
+                let probe_allocator = if output_allocator_scanout {
+                    device.allocator.clone()
+                } else {
+                    primary_allocator.clone().unwrap()
+                };
                 probe_vulkan_swapchain_target(
                     self.native_renderer.as_ref().unwrap(),
-                    primary_allocator.as_ref().unwrap(),
+                    &probe_allocator,
                     mode.size().0 as u32,
                     mode.size().1 as u32,
                     compositor.format(),

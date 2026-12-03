@@ -357,6 +357,9 @@ impl Curve {
     /// (0.42, 0.0, 0.58, 1.0)
     pub const MACOS_EASE_IN_EASE_OUT: Self = Self::CubicBezier(CubicBezier::MACOS_EASE_IN_EASE_OUT);
     pub const CA_EASE_IN_EASE_OUT: Self = Self::MACOS_EASE_IN_EASE_OUT;
+    /// Decelerating settle curve with a long tail, for cards sliding into
+    /// place without a sharp stop.
+    pub const MACOS_SETTLE: Self = Self::CubicBezier(CubicBezier::new(0.33, 1., 0.68, 1.));
 
     pub fn y(self, x: f64) -> f64 {
         self.into_core().sample(x)

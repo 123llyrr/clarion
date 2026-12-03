@@ -2702,6 +2702,13 @@ impl<W: LayoutElement> Workspace<W> {
         })
     }
 
+    /// Id of the most recently minimized window in this workspace.
+    pub fn last_minimized_window(&self) -> Option<W::Id> {
+        self.minimized
+            .last()
+            .map(|parked| parked.tile.window().id().clone())
+    }
+
     pub fn minimize_window(&mut self, window: &W::Id, visible: bool) -> bool {
         self.with_layout_transition(|this| {
             let Some(core_id) = this.core.id(window) else {
@@ -2867,6 +2874,36 @@ impl<W: LayoutElement> Workspace<W> {
             }
             true
         })
+    }
+
+    /// Stage Manager: keep only the focused window on screen.
+    ///
+    /// Presentation only: no window is resized, moved, maximized or
+    /// minimized. The caller hides the other windows of the workspace.
+    pub fn stage_manager_apply(&mut self) -> bool {
+        false
+    }
+
+    /// Leave the stage. Nothing to undo: geometry was never changed.
+    pub fn stage_manager_clear(&mut self) -> bool {
+        false
+    }
+
+    /// Rendered rect of a window in workspace coordinates.
+    pub fn window_render_rect(&self, window: &W::Id) -> Option<Rectangle<f64, Logical>> {
+        self.tiles_with_render_positions()
+            .find(|(tile, _, _)| tile.window().id() == window)
+            .map(|(tile, pos, _)| Rectangle::new(pos + tile.window_loc(), tile.window_size()))
+    }
+
+    /// Whether the window floats in this workspace.
+    pub fn is_floating_window(&self, window: &W::Id) -> bool {
+        self.floating.has_window(window)
+    }
+
+    /// Stage rect for a window: the window keeps its own position and size.
+    pub fn stage_target_rect(&self, window: &W::Id) -> Option<Rectangle<f64, Logical>> {
+        self.window_render_rect(window)
     }
 
     pub fn has_window(&self, window: &W::Id) -> bool {
@@ -3095,12 +3132,19 @@ impl<W: LayoutElement> Workspace<W> {
         SolidColorRenderElement::from_buffer(&buffer, Point::new(0., 0.), 1., Kind::Unspecified)
     }
 
-    pub fn render_above_top_layer(&self) -> bool {
+    pub fn fullscreen_window_above_top_layer(&self) -> Option<&W> {
         if self.tiling_mode() == clarion_ipc::TilingMode::Dwindle {
-            self.dwindle.is_active_pending_fullscreen()
+            self.dwindle
+                .is_active_pending_fullscreen()
+                .then(|| self.dwindle.active_window())
+                .flatten()
         } else {
-            self.scrolling.render_above_top_layer()
+            self.scrolling.fullscreen_window_above_top_layer()
         }
+    }
+
+    pub fn render_above_top_layer(&self) -> bool {
+        self.fullscreen_window_above_top_layer().is_some()
     }
 
     pub fn is_floating_visible(&self) -> bool {
@@ -3265,6 +3309,31 @@ impl<W: LayoutElement> Workspace<W> {
             self.dwindle.window_under(pos)
         } else {
             self.scrolling.window_under(pos)
+        }
+    }
+
+    /// Like [`Self::window_under`], but ignores collected windows so the
+    /// window underneath receives the input.
+    pub fn window_under_skipping(
+        &self,
+        pos: Point<f64, Logical>,
+        hidden: &[u64],
+    ) -> Option<(&W, HitType)> {
+        if self.is_floating_visible() {
+            if let Some(rv) = self
+                .floating
+                .tiles_with_render_positions()
+                .filter(|(tile, _)| !hidden.contains(&tile.window().core_id()))
+                .find_map(|(tile, tile_pos)| HitType::hit_tile(tile, tile_pos, pos))
+            {
+                return Some(rv);
+            }
+        }
+
+        if self.tiling_mode() == clarion_ipc::TilingMode::Dwindle {
+            self.dwindle.window_under_skipping(pos, hidden)
+        } else {
+            self.scrolling.window_under_skipping(pos, hidden)
         }
     }
 

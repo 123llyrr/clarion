@@ -93,6 +93,13 @@ pub enum Request {
     PickWindow,
     /// Request picking a color from the screen.
     PickColor,
+    /// Render downscaled previews of windows for the Shell's Dock.
+    WindowThumbnails {
+        /// Window ids from [`Window::id`].
+        ids: Vec<u64>,
+        /// Longest edge of each preview, in physical pixels.
+        max: u32,
+    },
     /// Perform an action.
     Action(Action),
     /// Change output configuration temporarily.
@@ -201,6 +208,8 @@ pub enum Response {
     PickedWindow(Option<Window>),
     /// Information about the picked color.
     PickedColor(Option<PickedColor>),
+    /// Downscaled BGRA previews, one entry per requested id.
+    WindowThumbnails(Vec<Option<WindowThumbnail>>),
     /// Output configuration change result.
     OutputConfigChanged(OutputConfigChanged),
     /// A compositor-owned preview with an automatic recovery deadline.
@@ -232,6 +241,20 @@ pub struct PickedColor {
     pub rgb: [f64; 3],
 }
 
+/// A small BGRA preview of one window, rendered by the compositor.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+pub struct WindowThumbnail {
+    /// Window id this preview belongs to.
+    pub id: u64,
+    /// Width in pixels.
+    pub width: u32,
+    /// Height in pixels.
+    pub height: u32,
+    /// Row-major BGRA pixels, standard base64.
+    pub bgra: String,
+}
+
 /// Actions that clarion can perform.
 // Variants in this enum should match the spelling of the ones in clarion-config. Most, but not all,
 // variants from clarion-config should be present here.
@@ -244,8 +267,15 @@ pub enum Action {
     /// Exit clarion.
     Quit {
         /// Skip the "Press Enter to confirm" prompt.
+        #[serde(default)]
         #[cfg_attr(feature = "clap", arg(short, long))]
         skip_confirmation: bool,
+    },
+    /// Change the virtual terminal.
+    ChangeVt {
+        /// Virtual terminal to change to.
+        #[cfg_attr(feature = "clap", arg(required = true))]
+        vt: u8,
     },
     /// Power off all monitors via DPMS.
     PowerOffMonitors {},
@@ -272,6 +302,7 @@ pub enum Action {
     /// Open the screenshot UI.
     Screenshot {
         ///  Whether to show the mouse pointer by default in the screenshot UI.
+        #[serde(default = "default_true")]
         #[cfg_attr(feature = "clap", arg(short = 'p', long, action = clap::ArgAction::Set, default_value_t = true))]
         show_pointer: bool,
 
@@ -288,10 +319,12 @@ pub enum Action {
         /// Write the screenshot to disk in addition to putting it in your clipboard.
         ///
         /// The screenshot is saved according to the `screenshot-path` config setting.
+        #[serde(default = "default_true")]
         #[cfg_attr(feature = "clap", arg(short = 'd', long, action = clap::ArgAction::Set, default_value_t = true))]
         write_to_disk: bool,
 
         /// Whether to include the mouse pointer in the screenshot.
+        #[serde(default = "default_true")]
         #[cfg_attr(feature = "clap", arg(short = 'p', long, action = clap::ArgAction::Set, default_value_t = true))]
         show_pointer: bool,
 
@@ -314,6 +347,7 @@ pub enum Action {
         /// Write the screenshot to disk in addition to putting it in your clipboard.
         ///
         /// The screenshot is saved according to the `screenshot-path` config setting.
+        #[serde(default = "default_true")]
         #[cfg_attr(feature = "clap", arg(short = 'd', long, action = clap::ArgAction::Set, default_value_t = true))]
         write_to_disk: bool,
 
@@ -321,6 +355,7 @@ pub enum Action {
         ///
         /// The pointer will be included only if the window is currently receiving pointer input
         /// (usually this means the pointer is on top of the window).
+        #[serde(default)]
         #[cfg_attr(feature = "clap", arg(short = 'p', long, action = clap::ArgAction::Set, default_value_t = false))]
         show_pointer: bool,
 
@@ -359,6 +394,27 @@ pub enum Action {
         #[cfg_attr(feature = "clap", arg(long))]
         id: Option<u64>,
     },
+    /// Make a window fullscreen.
+    #[cfg_attr(feature = "clap", clap(about = "Make the focused window fullscreen"))]
+    SetWindowFullscreen {
+        /// Id of the window to make fullscreen.
+        ///
+        /// If `None`, uses the focused window.
+        #[cfg_attr(feature = "clap", arg(long))]
+        id: Option<u64>,
+    },
+    /// Take a window out of fullscreen.
+    #[cfg_attr(
+        feature = "clap",
+        clap(about = "Take the focused window out of fullscreen")
+    )]
+    UnsetWindowFullscreen {
+        /// Id of the window to take out of fullscreen.
+        ///
+        /// If `None`, uses the focused window.
+        #[cfg_attr(feature = "clap", arg(long))]
+        id: Option<u64>,
+    },
     /// Toggle windowed (fake) fullscreen on a window.
     #[cfg_attr(
         feature = "clap",
@@ -371,11 +427,44 @@ pub enum Action {
         #[cfg_attr(feature = "clap", arg(long))]
         id: Option<u64>,
     },
+    /// Enable windowed (fake) fullscreen on a window.
+    #[cfg_attr(
+        feature = "clap",
+        clap(about = "Enable windowed (fake) fullscreen on the focused window")
+    )]
+    SetWindowedFullscreen {
+        /// Id of the window to enable windowed fullscreen on.
+        ///
+        /// If `None`, uses the focused window.
+        #[cfg_attr(feature = "clap", arg(long))]
+        id: Option<u64>,
+    },
+    /// Disable windowed (fake) fullscreen on a window.
+    #[cfg_attr(
+        feature = "clap",
+        clap(about = "Disable windowed (fake) fullscreen on the focused window")
+    )]
+    UnsetWindowedFullscreen {
+        /// Id of the window to disable windowed fullscreen on.
+        ///
+        /// If `None`, uses the focused window.
+        #[cfg_attr(feature = "clap", arg(long))]
+        id: Option<u64>,
+    },
     /// Minimize a window while retaining its mapped surface and workspace.
     MinimizeWindow {
         /// If absent, minimizes the currently focused window.
         #[cfg_attr(feature = "clap", arg(long))]
         id: Option<u64>,
+    },
+    /// Restore and focus a minimized window.
+    RestoreWindow {
+        /// If absent, restores the most recently minimized window.
+        #[cfg_attr(feature = "clap", arg(long))]
+        id: Option<u64>,
+        /// Restore to this output's current workspace instead of the active output.
+        #[cfg_attr(feature = "clap", arg(long))]
+        output: Option<String>,
     },
     /// Set reduced motion for all compositor animations in the current session.
     SetReducedMotion {
@@ -577,6 +666,7 @@ pub enum Action {
         ///
         /// If `true` (the default), the focus will follow the window to the new workspace. If
         /// `false`, the focus will remain on the original workspace.
+        #[serde(default = "default_true")]
         #[cfg_attr(feature = "clap", arg(long, action = clap::ArgAction::Set, default_value_t = true))]
         focus: bool,
     },
@@ -586,6 +676,7 @@ pub enum Action {
         ///
         /// If `true` (the default), the focus will follow the window to the new workspace. If
         /// `false`, the focus will remain on the original workspace.
+        #[serde(default = "default_true")]
         #[cfg_attr(feature = "clap", arg(long, action = clap::ArgAction::Set, default_value_t = true))]
         focus: bool,
     },
@@ -610,6 +701,7 @@ pub enum Action {
         /// If `true` (the default) and the window to move is focused, the focus will follow the
         /// window to the new workspace. If `false`, the focus will remain on the original
         /// workspace.
+        #[serde(default = "default_true")]
         #[cfg_attr(feature = "clap", arg(long, action = clap::ArgAction::Set, default_value_t = true))]
         focus: bool,
     },
@@ -619,6 +711,7 @@ pub enum Action {
         ///
         /// If `true` (the default), the focus will follow the column to the new workspace. If
         /// `false`, the focus will remain on the original workspace.
+        #[serde(default = "default_true")]
         #[cfg_attr(feature = "clap", arg(long, action = clap::ArgAction::Set, default_value_t = true))]
         focus: bool,
     },
@@ -628,6 +721,7 @@ pub enum Action {
         ///
         /// If `true` (the default), the focus will follow the column to the new workspace. If
         /// `false`, the focus will remain on the original workspace.
+        #[serde(default = "default_true")]
         #[cfg_attr(feature = "clap", arg(long, action = clap::ArgAction::Set, default_value_t = true))]
         focus: bool,
     },
@@ -641,6 +735,7 @@ pub enum Action {
         ///
         /// If `true` (the default), the focus will follow the column to the new workspace. If
         /// `false`, the focus will remain on the original workspace.
+        #[serde(default = "default_true")]
         #[cfg_attr(feature = "clap", arg(long, action = clap::ArgAction::Set, default_value_t = true))]
         focus: bool,
     },
@@ -846,6 +941,30 @@ pub enum Action {
         #[cfg_attr(feature = "clap", arg(long))]
         id: Option<u64>,
     },
+    /// Maximize a window to the screen edges.
+    #[cfg_attr(
+        feature = "clap",
+        clap(about = "Maximize the focused window to the screen edges")
+    )]
+    SetWindowMaximizedToEdges {
+        /// Id of the window to maximize to edges.
+        ///
+        /// If `None`, uses the focused window.
+        #[cfg_attr(feature = "clap", arg(long))]
+        id: Option<u64>,
+    },
+    /// Unmaximize a window from the screen edges.
+    #[cfg_attr(
+        feature = "clap",
+        clap(about = "Unmaximize the focused window from the screen edges")
+    )]
+    UnsetWindowMaximizedToEdges {
+        /// Id of the window to unmaximize from edges.
+        ///
+        /// If `None`, uses the focused window.
+        #[cfg_attr(feature = "clap", arg(long))]
+        id: Option<u64>,
+    },
     /// Change the width of the focused column.
     SetColumnWidth {
         /// How to change the width.
@@ -896,6 +1015,8 @@ pub enum Action {
     DebugToggleOpaqueRegions {},
     /// Toggle visualization of output damage.
     DebugToggleDamage {},
+    /// Toggle the touchpad on/off at runtime.
+    ToggleTouchpad {},
     /// Move the focused window between the floating and the tiling layout.
     ToggleWindowFloating {
         /// Id of the window to move.
@@ -936,6 +1057,7 @@ pub enum Action {
         id: Option<u64>,
 
         /// How to change the X position.
+        #[serde(default = "default_position_change")]
         #[cfg_attr(
             feature = "clap",
             arg(short, long, default_value = "+0", allow_hyphen_values = true)
@@ -943,6 +1065,7 @@ pub enum Action {
         x: PositionChange,
 
         /// How to change the Y position.
+        #[serde(default = "default_position_change")]
         #[cfg_attr(
             feature = "clap",
             arg(short, long, default_value = "+0", allow_hyphen_values = true)
@@ -1003,6 +1126,8 @@ pub enum Action {
     ToggleExpo {},
     /// Toggle the active workspace's infinite floating canvas.
     ToggleCanvas {},
+    /// Toggle the macOS-style Stage Manager presentation.
+    ToggleStageManager {},
     /// Pan the canvas camera by logical pixels (positive x is right, positive y is down).
     PanCanvas {
         /// Horizontal camera movement in logical pixels.
@@ -1417,6 +1542,7 @@ pub struct VrrToSet {
     )]
     pub vrr: bool,
     /// Only enable when the output shows a window matching the variable-refresh-rate window rule.
+    #[serde(default)]
     #[cfg_attr(feature = "clap", arg(long))]
     pub on_demand: bool,
 }
@@ -1896,7 +2022,7 @@ pub struct Cast {
     pub is_active: bool,
     /// Process ID of the screencast consumer, if known.
     ///
-    /// Currently, only wlr-screencopy screencasts can have a pid.
+    /// wlr-screencopy and ext-image-copy-capture casts can have a pid.
     pub pid: Option<i32>,
     /// PipeWire node ID of the screencast stream.
     ///
@@ -1918,6 +2044,13 @@ pub enum CastKind {
     /// Only wlr-screencopy with damage tracking is reported here. Screencopy without damage is
     /// treated as a regular screenshot and not reported as a screencast.
     WlrScreencopy,
+    /// ext-image-copy-capture protocol screencast.
+    ///
+    /// Sessions are only reported from their second frame, so one-shot
+    /// screenshot tools don't show up.
+    ExtImageCopyCapture,
+    /// ext-image-copy-capture cursor screencast.
+    ExtImageCopyCaptureCursor,
 }
 
 /// Target of a screencast.
@@ -2042,6 +2175,11 @@ pub enum Event {
         /// The new state of the overview.
         is_open: bool,
     },
+    /// Stage Manager was switched on or off.
+    StageManagerChanged {
+        /// Whether Stage Manager is now on.
+        on: bool,
+    },
     /// The configuration was reloaded.
     ///
     /// You will always receive this event when connecting to the event stream, indicating the last
@@ -2085,6 +2223,15 @@ pub enum Event {
     CastStopped {
         /// Stream ID of the stopped screencast.
         stream_id: u64,
+    },
+    /// Touchpad toggled on/off via [`Action::ToggleTouchpad`].
+    TouchpadToggled {
+        /// Whether the touchpad is now enabled.
+        ///
+        /// Note that this only indicates the [`Action::ToggleTouchpad`] state.
+        /// The touchpad can be disabled in hardware or via
+        /// `input { touchpad { off; } }`; that is not reflected here.
+        on: bool,
     },
 }
 
@@ -2500,6 +2647,14 @@ impl OutputAction {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_position_change() -> PositionChange {
+    PositionChange::AdjustFixed(0.)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2569,6 +2724,79 @@ mod tests {
             .validate()
             .is_err());
         }
+    }
+
+    #[test]
+    fn optional_action_fields_use_wire_defaults() {
+        let quit: Action = serde_json::from_str(r#"{"Quit":{}}"#).unwrap();
+        assert!(matches!(
+            quit,
+            Action::Quit {
+                skip_confirmation: false
+            }
+        ));
+
+        let screenshot: Action = serde_json::from_str(r#"{"ScreenshotScreen":{}}"#).unwrap();
+        assert!(matches!(
+            screenshot,
+            Action::ScreenshotScreen {
+                write_to_disk: true,
+                show_pointer: true,
+                path: None
+            }
+        ));
+
+        let move_window: Action =
+            serde_json::from_str(r#"{"MoveWindowToWorkspaceDown":{}}"#).unwrap();
+        assert!(matches!(
+            move_window,
+            Action::MoveWindowToWorkspaceDown { focus: true }
+        ));
+
+        let move_floating: Action = serde_json::from_str(r#"{"MoveFloatingWindow":{}}"#).unwrap();
+        assert!(matches!(
+            move_floating,
+            Action::MoveFloatingWindow {
+                id: None,
+                x: PositionChange::AdjustFixed(0.),
+                y: PositionChange::AdjustFixed(0.)
+            }
+        ));
+
+        let vrr: OutputAction = serde_json::from_str(r#"{"Vrr":{"vrr":{"vrr":true}}}"#).unwrap();
+        assert!(matches!(
+            vrr,
+            OutputAction::Vrr {
+                vrr: VrrToSet {
+                    vrr: true,
+                    on_demand: false
+                }
+            }
+        ));
+    }
+
+    #[test]
+    fn window_state_actions_round_trip_through_ipc_json() {
+        for json in [
+            r#"{"SetWindowFullscreen":{"id":null}}"#,
+            r#"{"UnsetWindowFullscreen":{"id":null}}"#,
+            r#"{"SetWindowedFullscreen":{"id":null}}"#,
+            r#"{"UnsetWindowedFullscreen":{"id":null}}"#,
+            r#"{"SetWindowMaximizedToEdges":{"id":7}}"#,
+            r#"{"UnsetWindowMaximizedToEdges":{"id":7}}"#,
+        ] {
+            let action: Action = serde_json::from_str(json).unwrap();
+            assert_eq!(serde_json::to_string(&action).unwrap(), json);
+        }
+    }
+
+    #[test]
+    fn change_vt_action_round_trips_through_ipc_json() {
+        let action: Action = serde_json::from_str(r#"{"ChangeVt":{"vt":3}}"#).unwrap();
+        assert_eq!(
+            serde_json::to_string(&action).unwrap(),
+            r#"{"ChangeVt":{"vt":3}}"#
+        );
     }
 
     #[test]
@@ -2652,6 +2880,25 @@ mod canvas_cli_tests {
         assert!(matches!(
             command.action,
             Action::PanCanvas { x: -200, y: -100 }
+        ));
+    }
+
+    #[test]
+    fn window_state_and_vt_actions_keep_their_cli_shape() {
+        let command = Command::try_parse_from(["clarion", "change-vt", "3"]).unwrap();
+        assert!(matches!(command.action, Action::ChangeVt { vt: 3 }));
+
+        let command =
+            Command::try_parse_from(["clarion", "set-window-fullscreen", "--id", "7"]).unwrap();
+        assert!(matches!(
+            command.action,
+            Action::SetWindowFullscreen { id: Some(7) }
+        ));
+
+        let command = Command::try_parse_from(["clarion", "unset-windowed-fullscreen"]).unwrap();
+        assert!(matches!(
+            command.action,
+            Action::UnsetWindowedFullscreen { id: None }
         ));
     }
 }

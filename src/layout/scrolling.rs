@@ -2801,18 +2801,46 @@ impl<W: LayoutElement> ScrollingSpace<W> {
     }
 
     pub fn tiles_with_ipc_layouts(&self) -> impl Iterator<Item = (&Tile<W>, WindowLayout)> {
+        let scale = self.scale;
+        let view = Rectangle::from_size(self.view_size);
+        // Use the stationary view offset so that reporting window layout does not spam IPC while
+        // a scrolling gesture is in progress.
+        let view_pos = self.column_x(self.order.active_index()) + self.view_offset.stationary();
+
         self.columns
             .iter()
+            .zip(self.column_xs(self.data.iter().copied()))
             .enumerate()
-            .flat_map(move |(col_idx, col)| {
-                col.tiles().enumerate().map(move |(tile_idx, (tile, _))| {
-                    let layout = WindowLayout {
-                        // Our indices are 1-based, consistent with the actions.
-                        pos_in_scrolling_layout: Some((col_idx + 1, tile_idx + 1)),
-                        ..tile.ipc_layout_template()
-                    };
-                    (tile, layout)
-                })
+            .flat_map(move |(col_idx, (col, col_x))| {
+                // Do not include the animated render offset here, consistently with floating.
+                let col_off = Point::from((col_x - view_pos, 0.));
+
+                col.tiles()
+                    .enumerate()
+                    .map(move |(tile_idx, (tile, tile_off))| {
+                        // Do not include the animated render offset here, consistently with
+                        // floating.
+                        let pos = col_off + tile_off;
+                        // Round to physical pixels.
+                        let pos = pos.to_physical_precise_round(scale).to_logical(scale);
+
+                        let mut layout = WindowLayout {
+                            // Our indices are 1-based, consistent with the actions.
+                            pos_in_scrolling_layout: Some((col_idx + 1, tile_idx + 1)),
+                            tile_pos_in_workspace_view: Some(pos.into()),
+                            ..tile.ipc_layout_template()
+                        };
+
+                        // Clear out tiles outside of the workspace view to avoid IPC spam. A
+                        // workspace with many columns should not report every column on each
+                        // scroll step.
+                        let bbox = Rectangle::new(pos, Size::from(layout.tile_size));
+                        if bbox.intersection(view).is_none() {
+                            layout.tile_pos_in_workspace_view = None;
+                        }
+
+                        (tile, layout)
+                    })
             })
     }
 
@@ -3269,19 +3297,21 @@ impl<W: LayoutElement> ScrollingSpace<W> {
         true
     }
 
-    pub fn render_above_top_layer(&self) -> bool {
+    pub fn fullscreen_window_above_top_layer(&self) -> Option<&W> {
         // Render above the top layer if we're on a fullscreen window and the view is stationary.
-        if self.columns.is_empty() {
-            return false;
+        if self.columns.is_empty() || !self.view_offset.is_static() {
+            return None;
         }
 
-        if !self.view_offset.is_static() {
-            return false;
-        }
-
-        self.columns[self.order.active_index()]
+        let column = &self.columns[self.order.active_index()];
+        column
             .sizing_mode()
             .is_fullscreen()
+            .then(|| column.tiles[column.policy.active_index()].window())
+    }
+
+    pub fn render_above_top_layer(&self) -> bool {
+        self.fullscreen_window_above_top_layer().is_some()
     }
 
     pub(crate) fn scene_items<'a>(
@@ -3452,6 +3482,53 @@ impl<W: LayoutElement> ScrollingSpace<W> {
 
                 let tile_pos = col_pos + tile_off + tile.render_offset();
                 // Round to physical pixels.
+                let tile_pos = tile_pos.to_physical_precise_round(scale).to_logical(scale);
+
+                if let Some(rv) = HitType::hit_tile(tile, tile_pos, pos) {
+                    return Some(rv);
+                }
+            }
+        }
+
+        None
+    }
+
+    /// Like [`Self::window_under`], but skips windows whose core id is in
+    /// `hidden` (Stage Manager collects them without removing them).
+    pub fn window_under_skipping(
+        &self,
+        pos: Point<f64, Logical>,
+        hidden: &[u64],
+    ) -> Option<(&W, HitType)> {
+        let scale = self.scale;
+        for (col, col_pos) in self.columns_with_render_positions() {
+            if col.policy.display_mode == ColumnDisplay::Tabbed && col.sizing_mode().is_normal() {
+                let col_pos = col_pos.to_physical_precise_round(scale).to_logical(scale);
+
+                if let Some(idx) = col.tab_indicator.hit(
+                    col.tab_indicator_area(),
+                    col.tiles.len(),
+                    scale,
+                    pos - col_pos,
+                ) {
+                    let tile = &col.tiles[idx];
+                    if !hidden.contains(&tile.window().core_id()) {
+                        return Some((
+                            tile.window(),
+                            HitType::Activate {
+                                is_tab_indicator: true,
+                            },
+                        ));
+                    }
+                }
+            }
+
+            for (tile, tile_off, visible) in col.tiles_in_render_order() {
+                if !visible || hidden.contains(&tile.window().core_id()) {
+                    continue;
+                }
+
+                let tile_pos = col_pos + tile_off + tile.render_offset();
                 let tile_pos = tile_pos.to_physical_precise_round(scale).to_logical(scale);
 
                 if let Some(rv) = HitType::hit_tile(tile, tile_pos, pos) {

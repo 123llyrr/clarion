@@ -271,6 +271,12 @@ impl Drop for WaylandWindow {
         let mut state = self.0.state.borrow_mut();
         let surface_id = state.surface.id();
         let client = state.client.clone();
+        // Queued platform tasks (notably `resize`, which runs on the executor)
+        // keep the state alive after the window is gone. Mark it closed first:
+        // the renderer and its Vulkan surface are destroyed below, and any task
+        // that wakes up afterwards must not query that surface again (NVIDIA's
+        // WSI dereferences the destroyed `wl_surface` and faults).
+        state.closed = true;
 
         state.renderer.destroy();
         if let Some(decoration) = &state.decoration {
@@ -393,6 +399,12 @@ impl WaylandWindow {
                 .wm_base
                 .get_xdg_surface(&surface, &globals.qh, surface.id());
             let toplevel = xdg_surface.get_toplevel(&globals.qh, surface.id());
+            // Announce the application id before the initial commit below, so
+            // the compositor's initial configure already sees it and applies
+            // window rules for the surface instead of tiling it first.
+            if let Some(app_id) = params.app_id.as_deref() {
+                toplevel.set_app_id(app_id.to_owned());
+            }
             if params.kind == WindowKind::Floating {
                 toplevel.set_parent(parent.as_ref());
             }
@@ -859,6 +871,13 @@ impl WaylandWindowStatePtr {
     pub fn set_size_and_scale(&self, size: Option<Size<Pixels>>, scale: Option<f32>) {
         let (size, scale) = {
             let mut state = self.state.borrow_mut();
+            // `resize` spawns a task so callbacks can re-enter the window. A
+            // later frame may have dropped the window (and destroyed its
+            // surface) before that task runs; resizing a closed window would
+            // touch the dead swapchain.
+            if state.closed {
+                return;
+            }
             if size.is_none_or(|size| size == state.bounds.size)
                 && scale.is_none_or(|scale| scale == state.scale)
             {
@@ -1067,8 +1086,7 @@ impl PlatformWindow for WaylandWindow {
 
     fn set_input_region(&self, rectangles: Option<&[Bounds<Pixels>]>) {
         let mut state = self.borrow_mut();
-        let requested =
-            rectangles.map(|rectangles| rectangles.iter().take(256).copied().collect::<Vec<_>>());
+        let requested = rectangles.map(requested_region);
         if state.closed || state.input_region == requested {
             return;
         }
@@ -1093,8 +1111,7 @@ impl PlatformWindow for WaylandWindow {
 
     fn set_glass_region(&self, rectangles: Option<&[Bounds<Pixels>]>) {
         let mut state = self.borrow_mut();
-        let requested =
-            rectangles.map(|rectangles| rectangles.iter().take(256).copied().collect::<Vec<_>>());
+        let requested = rectangles.map(requested_region);
         if state.closed || state.glass_region == requested {
             return;
         }
@@ -1103,6 +1120,24 @@ impl PlatformWindow for WaylandWindow {
         // its resting surface while lifted controls stay clickable outside it.
         sync_background_effect(&mut state);
         state.surface.commit();
+    }
+
+    fn start_file_drag(
+        &self,
+        paths: Vec<std::path::PathBuf>,
+        icon: Option<crate::FileDragIcon>,
+    ) -> bool {
+        let state = self.borrow();
+        if state.closed {
+            return false;
+        }
+        let surface = state.surface.clone();
+        let client = state.client.clone();
+        drop(state);
+        client
+            .get_client()
+            .borrow_mut()
+            .start_file_drag(&surface, paths, icon)
     }
 
     fn scale_factor(&self) -> f32 {
@@ -1409,6 +1444,16 @@ fn update_window(mut state: RefMut<WaylandWindowState>) {
     sync_background_effect(&mut state);
 
     region.destroy();
+}
+
+/// Keep every rectangle a surface asks for. The protocol encoder
+/// ([`background_effect::rectangles`]) already bounds the request, but a
+/// second, tighter cap here silently starves whatever was reported last: a
+/// scanline mask (a tilted Dock label follows its own outline one row at a
+/// time) fills a few hundred rectangles, and truncating it drops the labels at
+/// the end of the list while the first few keep their frost.
+fn requested_region(rectangles: &[Bounds<Pixels>]) -> Vec<Bounds<Pixels>> {
+    rectangles.iter().take(4096).copied().collect()
 }
 
 /// Request glass only for explicitly Blurred windows. Transparent preview,

@@ -703,9 +703,18 @@ impl Default for Postprocess {
     }
 }
 
+/// Per-pixel alpha mask sampled from an already-imported surface texture.
+pub(crate) struct MaskDraw {
+    pub texture: VulkanTexture,
+    /// Row-major affine mapping clip-geometry UV to mask UV:
+    /// `[m00, m01, m10, m11, tx, ty]`.
+    pub matrix: [f32; 6],
+}
+
 pub struct NativeFrame<'a> {
     clip: super::pipeline::TextureClip,
     postprocess: Postprocess,
+    mask: Option<MaskDraw>,
     frame: VulkanFrame<'a>,
     target: VulkanTexture,
     white: VulkanTexture,
@@ -730,6 +739,13 @@ pub struct NativeFrame<'a> {
 }
 
 impl NativeRenderer {
+    /// Hand the imported client textures of closed applications back. The
+    /// sweeper calls this every few frames so an idle desktop does not keep
+    /// them until the next window maps.
+    pub(crate) fn prune_import_caches(&mut self) {
+        self.renderer.prune_import_caches();
+    }
+
     #[cfg(test)]
     pub(crate) fn target_cache_count_for_test(&self) -> usize {
         self.renderer.target_cache.len()
@@ -1419,6 +1435,7 @@ impl NativeRenderer {
                 crate::render_helpers::shaders::ProgramType::Resize
                     | crate::render_helpers::shaders::ProgramType::Close
                     | crate::render_helpers::shaders::ProgramType::Open
+                    | crate::render_helpers::shaders::ProgramType::Genie
             ),
             "unsupported native animation program kind"
         );
@@ -2360,6 +2377,7 @@ impl Renderer for NativeRenderer {
             completion_permit: Some(completion_permit),
             clip: Default::default(),
             postprocess: Default::default(),
+            mask: None,
             pending: &mut self.pending,
             completions: &self.completions,
             completion_wakeup: self.completion_wakeup.clone(),
@@ -2765,6 +2783,45 @@ impl ImportMem for NativeRenderer {
         Box::new(formats.into_iter())
     }
 }
+impl NativeRenderer {
+    /// Formats and modifiers the renderer can bind as a DMA-BUF render target.
+    ///
+    /// This is the capture-facing counterpart of `ImportDma::dmabuf_formats`,
+    /// which only lists sampleable formats.
+    /// Release scratch textures the compositor no longer redraws (see
+    /// `VulkanRenderer::trim_scratch_pool`).
+    pub(crate) fn trim_scratch_pool(&self, keep_bytes: u64) -> u64 {
+        self.renderer.trim_scratch_pool(keep_bytes)
+    }
+
+    pub(crate) fn scratch_bytes(&self) -> u64 {
+        self.renderer.scratch_bytes()
+    }
+
+    pub(crate) fn trim_color_scratch_pool(&self, keep_bytes: u64) -> u64 {
+        self.color_scratch_pool.trim_to(keep_bytes)
+    }
+
+    pub(crate) fn color_scratch_bytes(&self) -> u64 {
+        self.color_scratch_pool.bytes()
+    }
+
+    pub(crate) fn dmabuf_render_formats(&self) -> Vec<(Fourcc, Vec<Modifier>)> {
+        let mut formats: Vec<(Fourcc, Vec<Modifier>)> = Vec::new();
+        for format in self.target_formats.iter() {
+            match formats.iter_mut().find(|(code, _)| *code == format.code) {
+                Some((_, modifiers)) => {
+                    if !modifiers.contains(&format.modifier) {
+                        modifiers.push(format.modifier);
+                    }
+                }
+                None => formats.push((format.code, vec![format.modifier])),
+            }
+        }
+        formats
+    }
+}
+
 impl ImportDma for NativeRenderer {
     fn dmabuf_formats(&self) -> FormatSet {
         self.sample_formats.clone()
@@ -3118,6 +3175,10 @@ impl NativeFrame<'_> {
 
     pub(crate) fn replace_postprocess(&mut self, postprocess: Postprocess) -> Postprocess {
         std::mem::replace(&mut self.postprocess, postprocess)
+    }
+
+    pub(crate) fn replace_mask(&mut self, mask: Option<MaskDraw>) -> Option<MaskDraw> {
+        std::mem::replace(&mut self.mask, mask)
     }
 
     pub fn output_size(&self) -> Size<i32, Physical> {
@@ -3751,10 +3812,21 @@ impl NativeFrame<'_> {
             clip: self.clip,
             noise: self.postprocess.noise,
             saturation: self.postprocess.saturation,
-            target_size: [self.frame.width as f32, self.frame.height as f32],
+            mask_translate: self
+                .mask
+                .as_ref()
+                .map_or([0.; 2], |mask| [mask.matrix[4], mask.matrix[5]]),
             bg_color: self.postprocess.bg_color,
             fade_cutoff,
             hdr_transfer: 0.,
+            mask_linear: self.mask.as_ref().map_or([0.; 4], |mask| {
+                [
+                    mask.matrix[0],
+                    mask.matrix[1],
+                    mask.matrix[2],
+                    mask.matrix[3],
+                ]
+            }),
         };
         let disjoint = crate::render_helpers::damage_region::disjoint_damage(damage, dst.size);
         for mut rect in disjoint {
@@ -3762,7 +3834,12 @@ impl NativeFrame<'_> {
             if let Some(rect) = rect.intersection(Rectangle::from_size(self.size)) {
                 let rect = self.transform.transform_rect_in(rect, &self.size);
                 self.frame.set_clip(Some(rect));
-                self.frame.draw_quad(texture, pc, linear)?;
+                if let Some(mask) = &self.mask {
+                    self.frame
+                        .draw_quad_masked(texture, &mask.texture, pc, linear)?;
+                } else {
+                    self.frame.draw_quad(texture, pc, linear)?;
+                }
                 self.record_output_damage(rect);
             }
         }

@@ -13,7 +13,7 @@ use crate::icons::IconResolver;
 
 pub type CatalogEnvironment = HashMap<String, String>;
 const MAX_DESKTOP_BYTES: u64 = 1024 * 1024;
-const CATALOG_ICON_PIXELS: u32 = 128;
+const CATALOG_ICON_PIXELS: u32 = 256;
 
 /// Stable semantic application groups; presentation belongs to the Shell.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -146,8 +146,29 @@ pub struct DesktopApp {
     pub category: AppCategory,
     pub icon_path: Option<PathBuf>,
     pub icon_name: Option<String>,
+    /// The Wayland/X11 app id the application sets on its windows, when its
+    /// desktop entry declares one. Compositors report this instead of the
+    /// desktop file id for some toolkits (Electron, KDE).
+    pub startup_wm_class: Option<String>,
     /// Lowercase MIME types this application claims in its desktop entry.
     pub mime_types: Vec<String>,
+    /// Reusable `[Desktop Action ...]` entries referenced by `Actions=`.
+    pub actions: Vec<DesktopAction>,
+}
+
+/// One executable entry from a desktop file's `Actions=` list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DesktopAction {
+    /// Action identifier used in `Actions=` and `[Desktop Action ...]`.
+    pub id: String,
+    /// Localized `Name` of the action group.
+    pub name: String,
+    /// Raw `Exec` line, expanded when the action is launched.
+    pub exec: String,
+    /// Optional icon name from the action group.
+    pub icon: Option<String>,
+    /// Icon resolved through the same theme resolver as application icons.
+    pub icon_path: Option<PathBuf>,
 }
 
 /// An immutable snapshot; reload off the UI thread and replace the whole catalog.
@@ -256,6 +277,11 @@ impl AppCatalog {
                 let icon_path = icon_name
                     .as_deref()
                     .and_then(|name| icons.resolve(name, CATALOG_ICON_PIXELS));
+                let startup_wm_class = values
+                    .get("StartupWMClass")
+                    .map(|class| class.trim())
+                    .filter(|class| !class.is_empty())
+                    .map(str::to_owned);
                 let mut seen_mimes = HashSet::new();
                 let mime_types = string_list(
                     values
@@ -274,6 +300,17 @@ impl AppCatalog {
                 .filter(|mime| seen_mimes.insert(mime.clone()))
                 .take(128)
                 .collect();
+                let mut actions: Vec<DesktopAction> = parse_desktop_actions(&source, &locales)
+                    .into_iter()
+                    .filter(|action| executables.exec_available(&action.exec))
+                    .take(16)
+                    .collect();
+                for action in &mut actions {
+                    action.icon_path = action
+                        .icon
+                        .as_deref()
+                        .and_then(|name| icons.resolve(name, CATALOG_ICON_PIXELS));
+                }
                 apps.push(DesktopApp {
                     id,
                     name,
@@ -285,7 +322,9 @@ impl AppCatalog {
                     categories,
                     icon_path,
                     icon_name,
+                    startup_wm_class,
                     mime_types,
+                    actions,
                 });
             }
         }
@@ -386,7 +425,7 @@ pub(crate) fn data_roots(environment: &CatalogEnvironment) -> Vec<PathBuf> {
     roots
 }
 
-fn read_desktop(path: &Path) -> Option<String> {
+pub(crate) fn read_desktop(path: &Path) -> Option<String> {
     let metadata = fs::metadata(path).ok()?;
     if !metadata.is_file() || metadata.len() > MAX_DESKTOP_BYTES {
         return None;
@@ -425,6 +464,88 @@ fn parse_desktop_entry(source: &str) -> HashMap<String, String> {
     values
 }
 
+/// Parse all groups so reusable desktop actions can be resolved.
+fn parse_desktop_groups(source: &str) -> HashMap<String, HashMap<String, String>> {
+    let mut groups: HashMap<String, HashMap<String, String>> = HashMap::new();
+    let mut group: Option<String> = None;
+    for raw in source.trim_start_matches('\u{feff}').lines() {
+        let line = raw.trim();
+        if line.starts_with('[') {
+            group = line
+                .strip_prefix('[')
+                .and_then(|line| line.strip_suffix(']'))
+                .map(str::to_owned);
+            continue;
+        }
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some(group) = group.as_ref() else {
+            continue;
+        };
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        if !key.is_empty() {
+            groups
+                .entry(group.clone())
+                .or_default()
+                .insert(key.to_owned(), unescape(value.trim()));
+        }
+    }
+    groups
+}
+
+/// Reusable desktop actions in the order declared by the entry's `Actions=`.
+pub(crate) fn parse_desktop_actions(
+    source: &str,
+    locales: &[String],
+) -> Vec<DesktopAction> {
+    let groups = parse_desktop_groups(source);
+    let Some(entry) = groups.get("Desktop Entry") else {
+        return Vec::new();
+    };
+    let actions = string_list(
+        entry
+            .get("Actions")
+            .map(String::as_str)
+            .unwrap_or_default(),
+    );
+    let mut seen = HashSet::new();
+    actions
+        .into_iter()
+        .filter(|id| !id.is_empty() && id.len() <= 128 && seen.insert(id.clone()))
+        .filter_map(|id| {
+            let group = groups.get(&format!("Desktop Action {id}"))?;
+            if group
+                .get("Hidden")
+                .is_some_and(|value| value == "true")
+            {
+                return None;
+            }
+            let exec = group.get("Exec").map(|exec| exec.trim()).unwrap_or("");
+            if exec.is_empty() || exec_words(exec).is_none() {
+                return None;
+            }
+            let name = localized_value(group, "Name", locales).trim();
+            let name = if name.is_empty() { id.clone() } else { name.to_owned() };
+            let icon = group
+                .get("Icon")
+                .map(|icon| icon.trim())
+                .filter(|icon| !icon.is_empty())
+                .map(str::to_owned);
+            Some(DesktopAction {
+                id,
+                name,
+                exec: exec.to_owned(),
+                icon,
+                icon_path: None,
+            })
+        })
+        .collect()
+}
+
 fn unescape(value: &str) -> String {
     let mut chars = value.chars().peekable();
     let mut output = String::with_capacity(value.len());
@@ -457,7 +578,7 @@ fn string_list(value: &str) -> Vec<String> {
         .collect()
 }
 
-fn locale_candidates(environment: &CatalogEnvironment) -> Vec<String> {
+pub(crate) fn locale_candidates(environment: &CatalogEnvironment) -> Vec<String> {
     let raw = ["LC_ALL", "LC_MESSAGES", "LANG"]
         .iter()
         .find_map(|key| environment.get(*key).filter(|value| !value.is_empty()))
@@ -605,7 +726,7 @@ fn environment_assignment(value: &str) -> bool {
 }
 
 /// Desktop Entry argument boundaries, not shell syntax: single quotes are literal.
-fn exec_words(value: &str) -> Option<Vec<String>> {
+pub(crate) fn exec_words(value: &str) -> Option<Vec<String>> {
     let mut words = Vec::new();
     let mut token = String::new();
     let mut quoted = false;
@@ -769,6 +890,32 @@ mod tests {
         assert_eq!(catalog.search("中文 missing").len(), 0);
         assert_eq!(catalog.search(" \t\n").len(), 1);
         assert_eq!(catalog.search("ignored").len(), 0);
+    }
+
+    #[test]
+    fn desktop_actions_are_parsed_in_declared_order() {
+        let mut fixture = Fixture::new();
+        fixture.env.insert("LANG".into(), "zh_CN.UTF-8".into());
+        fixture.executable("editor");
+        fixture.entry(
+            "user",
+            "editor.desktop",
+            "Exec=editor %U\nActions=new;settings;missing;\n[Desktop Action new]\nName=New Window\nName[zh_CN]=新窗口\nExec=editor --new-window\nIcon=window-new\n[Desktop Action settings]\nName=Settings\nExec=editor --settings\n[Desktop Action missing]\nName=No Exec\n",
+        );
+        let catalog = fixture.load();
+        let app = catalog.get("editor.desktop").unwrap();
+        assert_eq!(
+            app.actions
+                .iter()
+                .map(|action| action.id.as_str())
+                .collect::<Vec<_>>(),
+            ["new", "settings"]
+        );
+        assert_eq!(app.actions[0].name, "新窗口");
+        assert_eq!(app.actions[0].exec, "editor --new-window");
+        assert_eq!(app.actions[0].icon.as_deref(), Some("window-new"));
+        assert_eq!(app.actions[1].name, "Settings");
+        assert!(app.actions[1].icon.is_none());
     }
 
     #[test]
@@ -1023,11 +1170,7 @@ mod tests {
         let catalog = fixture.load();
         let viewer = catalog.get("viewer.desktop").unwrap();
         assert_eq!(viewer.mime_types, ["text/plain", "image/png"]);
-        assert!(catalog
-            .get("plain.desktop")
-            .unwrap()
-            .mime_types
-            .is_empty());
+        assert!(catalog.get("plain.desktop").unwrap().mime_types.is_empty());
     }
 
     #[test]

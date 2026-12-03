@@ -48,6 +48,7 @@ pub mod shader_element;
 pub mod shaders;
 pub mod shadow;
 pub mod snapshot;
+pub mod thumbnail;
 pub mod solid_color;
 pub mod surface;
 pub(crate) mod sync;
@@ -55,6 +56,22 @@ pub mod texture;
 pub(crate) mod transition_capture;
 pub mod vulkan;
 pub mod xray;
+
+/// Opacity for a popup surface.
+///
+/// Input-method popups are not part of the window or layer they attach to, so
+/// their opacity rules must not make the candidate window translucent.
+pub(crate) fn popup_alpha(
+    parent_alpha: f32,
+    is_input_method: bool,
+    popup_opacity: Option<f32>,
+) -> f32 {
+    if is_input_method {
+        1.
+    } else {
+        parent_alpha * popup_opacity.unwrap_or(1.).clamp(0., 1.)
+    }
+}
 
 /// A rendering context.
 ///
@@ -397,8 +414,10 @@ fn shm_capture_layout(
     data: shm::BufferData,
 ) -> anyhow::Result<ShmCaptureLayout> {
     ensure!(
-        data.format == wl_shm::Format::Xrgb8888
-            && data.width == size.w
+        matches!(
+            data.format,
+            wl_shm::Format::Xrgb8888 | wl_shm::Format::Argb8888
+        ) && data.width == size.w
             && data.height == size.h
             && size.w > 0
             && size.h > 0
@@ -429,6 +448,17 @@ fn shm_capture_layout(
     })
 }
 
+/// Fourcc matching a validated SHM capture buffer's format.
+pub(crate) fn shm_capture_fourcc(buffer: &WlBuffer) -> Option<Fourcc> {
+    shm::with_buffer_contents(buffer, |_, _, data| match data.format {
+        wl_shm::Format::Xrgb8888 => Some(Fourcc::Xrgb8888),
+        wl_shm::Format::Argb8888 => Some(Fourcc::Argb8888),
+        _ => None,
+    })
+    .ok()
+    .flatten()
+}
+
 /// Validate the client buffer, then render a capture texture without downloading
 /// it. The returned texture can be submitted to DeferredCaptureRenderer. No SHM
 /// mapping or SIGBUS guard is retained during GPU work or asynchronous readback.
@@ -450,10 +480,18 @@ where
         .mode()
         .try_into()
         .context("invalid capture output mode")?;
-    shm::with_buffer_contents(buffer, |_, len, data| shm_capture_layout(size, len, data))
+    let format =
+        shm::with_buffer_contents(buffer, |_, len, data| -> anyhow::Result<wl_shm::Format> {
+            shm_capture_layout(size, len, data)?;
+            Ok(data.format)
+        })
         .context("expected SHM capture buffer")??;
-    let mut texture = create_texture(renderer, size, Fourcc::Xrgb8888)
-        .context("error creating SHM capture texture")?;
+    let fourcc = match format {
+        wl_shm::Format::Argb8888 => Fourcc::Argb8888,
+        _ => Fourcc::Xrgb8888,
+    };
+    let mut texture =
+        create_texture(renderer, size, fourcc).context("error creating SHM capture texture")?;
     {
         let mut target = renderer
             .bind(&mut texture)
@@ -534,11 +572,12 @@ where
         .mode()
         .try_into()
         .context("invalid capture output mode")?;
+    let fourcc = shm_capture_fourcc(buffer).context("invalid SHM capture buffer")?;
     let mapping = renderer
         .copy_texture(
             &texture,
             Rectangle::from_size((size.w, size.h).into()),
-            Fourcc::Xrgb8888,
+            fourcc,
         )
         .context("error copying SHM capture texture")?;
     let bytes = renderer
@@ -610,6 +649,18 @@ where
 }
 
 #[cfg(test)]
+mod popup_opacity_tests {
+    use super::popup_alpha;
+
+    #[test]
+    fn input_method_popups_ignore_parent_and_popup_opacity() {
+        assert_eq!(popup_alpha(0.25, true, Some(0.1)), 1.);
+        assert_eq!(popup_alpha(0.25, false, Some(0.5)), 0.125);
+        assert_eq!(popup_alpha(0.25, false, None), 0.25);
+    }
+}
+
+#[cfg(test)]
 mod shm_capture_tests {
     use super::*;
 
@@ -662,12 +713,21 @@ mod shm_capture_tests {
             },
             shm::BufferData { width: 3, ..data() },
             shm::BufferData {
-                format: wl_shm::Format::Argb8888,
+                format: wl_shm::Format::Rgb565,
                 ..data()
             },
         ] {
             assert!(shm_capture_layout(size, pool.len(), invalid).is_err());
         }
+        assert!(shm_capture_layout(
+            size,
+            pool.len(),
+            shm::BufferData {
+                format: wl_shm::Format::Argb8888,
+                ..data()
+            }
+        )
+        .is_ok());
         assert!(shm_capture_layout((0, 3).into(), pool.len(), data()).is_err());
     }
 }

@@ -26,6 +26,8 @@ pub struct FolderEntry {
     pub path: PathBuf,
     pub name: String,
     pub kind: FolderEntryKind,
+    /// Finder-style tags (`user.xdg.tags`), drawn as dots on the artwork.
+    pub tags: Vec<String>,
     pub modified: Option<SystemTime>,
     pub size: u64,
 }
@@ -41,8 +43,7 @@ pub fn scan_folder(
     sort: FolderSort,
     descending: bool,
 ) -> anyhow::Result<FolderSnapshot> {
-    let directory =
-        fs::read_dir(path).with_context(|| format!("读取文件夹 {}", path.display()))?;
+    let directory = fs::read_dir(path).with_context(|| format!("读取文件夹 {}", path.display()))?;
     let mut entries = Vec::new();
     let mut visited = 0usize;
     let mut truncated = false;
@@ -81,10 +82,12 @@ pub fn scan_folder(
             FolderEntryKind::Document
         };
         let name = file_name.to_string_lossy().into_owned();
+        let tags = crate::file_icons::tags(&entry_path);
         entries.push(FolderEntry {
             path: entry_path,
             name,
             kind,
+            tags,
             modified: metadata.modified().ok(),
             size: if metadata.is_file() {
                 metadata.len()
@@ -97,10 +100,48 @@ pub fn scan_folder(
     Ok(FolderSnapshot { entries, truncated })
 }
 
+/// Warm the artwork for a folder's cards after the scan and before the popup
+/// asks for it. Runs on the scan thread with a small pool, so the render path
+/// only reads the icon caches and a folder full of pictures never decodes on
+/// the UI thread.
+pub fn warm_previews(entries: &[FolderEntry]) {
+    // The Dock's tile shows at most a few preview cards; the folder contents
+    // use the whole-frame variant.
+    warm_with(
+        &entries[..entries.len().min(4)],
+        crate::file_icons::prewarm_card,
+    );
+    warm_with(entries, crate::file_icons::prewarm);
+}
+
+fn warm_with<F>(entries: &[FolderEntry], warm: F)
+where
+    F: Fn(&Path) + Sync,
+{
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    const WARM_THREADS: usize = 4;
+    if entries.is_empty() {
+        return;
+    }
+    let cursor = AtomicUsize::new(0);
+    let threads = entries.len().min(WARM_THREADS);
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| loop {
+                let index = cursor.fetch_add(1, Ordering::Relaxed);
+                let Some(entry) = entries.get(index) else {
+                    break;
+                };
+                warm(&entry.path);
+            });
+        }
+    });
+}
+
 pub fn sort_folder_entries(entries: &mut [FolderEntry], sort: FolderSort, descending: bool) {
     entries.sort_by(|a, b| {
-        let group = (a.kind != FolderEntryKind::Directory)
-            .cmp(&(b.kind != FolderEntryKind::Directory));
+        let group =
+            (a.kind != FolderEntryKind::Directory).cmp(&(b.kind != FolderEntryKind::Directory));
         if group != Ordering::Equal {
             return group;
         }
@@ -117,9 +158,7 @@ pub fn sort_folder_entries(entries: &mut [FolderEntry], sort: FolderSort, descen
         };
         let names = natural_name_cmp(&a.name, &b.name);
         let names = if descending { names.reverse() } else { names };
-        primary
-            .then(names)
-            .then_with(|| a.path.cmp(&b.path))
+        primary.then(names).then_with(|| a.path.cmp(&b.path))
     });
 }
 
@@ -177,7 +216,9 @@ fn take_number(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> u64 {
         if !ch.is_ascii_digit() {
             break;
         }
-        value = value.saturating_mul(10).saturating_add(ch as u64 - b'0' as u64);
+        value = value
+            .saturating_mul(10)
+            .saturating_add(ch as u64 - b'0' as u64);
         chars.next();
     }
     value
@@ -194,6 +235,29 @@ mod tests {
         fs::write(path, vec![b'x'; bytes]).unwrap();
         let file = fs::File::options().write(true).open(path).unwrap();
         file.set_modified(modified).unwrap();
+    }
+
+    #[test]
+    fn warming_a_folder_visits_every_entry_once() {
+        let entries: Vec<FolderEntry> = (0..40)
+            .map(|index| FolderEntry {
+                path: PathBuf::from(format!("/tmp/photo-{index}.png")),
+                name: format!("photo-{index}.png"),
+                kind: FolderEntryKind::Image,
+                tags: Vec::new(),
+                modified: None,
+                size: 0,
+            })
+            .collect();
+        let seen = std::sync::Mutex::new(Vec::new());
+        warm_with(&entries, |path| {
+            seen.lock().unwrap().push(path.to_path_buf());
+        });
+        let mut seen = seen.into_inner().unwrap();
+        seen.sort();
+        let mut expected: Vec<PathBuf> = entries.iter().map(|entry| entry.path.clone()).collect();
+        expected.sort();
+        assert_eq!(seen, expected, "every card must be warmed exactly once");
     }
 
     #[test]

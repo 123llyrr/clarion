@@ -143,6 +143,7 @@ input {
 >     }
 > }
 > ```
+> The file is watched, and the keymap reloads when it changes.
 
 > [!NOTE]
 > If the `xkb` section is empty (like it is by default), clarion will fetch xkb settings from systemd-localed at `org.freedesktop.locale1` over D-Bus.
@@ -218,6 +219,11 @@ A few settings are common between input devices:
 
 - `off`: if set, no events will be sent from this device.
 
+> [!TIP]
+> For touchpads, you can also toggle them at runtime with the
+> [`toggle-touchpad` action](./Configuration:-Key-Bindings.md#toggle-touchpad),
+> without editing the config.
+
 A few settings are common between `touchpad`, `mouse`, `trackpoint`, and `trackball`:
 
 - `natural-scroll`: if set, inverts the scrolling direction.
@@ -232,6 +238,7 @@ A few settings are common between `touchpad`, `mouse`, `trackpoint`, and `trackb
 
 Settings specific to `touchpad`s:
 
+- `pinch-sensitivity`: scales the sensitivity of pinch gestures sent to applications. Values above `1.0` increase sensitivity, below `1.0` decrease it. This is multiplied with any `pinch-sensitivity` window rule.
 - `tap`: tap-to-click.
 - `dwt`: disable-when-typing.
 - `dwtp`: disable-when-trackpointing.
