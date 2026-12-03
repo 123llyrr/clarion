@@ -153,14 +153,15 @@ pub(crate) fn dock_menu_text_content_height(state: &ViewState, id: &str) -> f32 
     if let Some(entry) = state.catalog.get(id) {
         rows += entry.actions.len() as f32;
     }
-    let separator = if state.dock_recents.is_empty() { 0. } else { 1. };
+    let separator = if state.dock_recents.is_empty() {
+        0.
+    } else {
+        1.
+    };
     if separator > 0. {
         rows += 1. + state.dock_recents.len() as f32;
     }
-    2. * DOCK_MENU_PAD
-        + rows * DOCK_MENU_ROW
-        + separator
-        + (rows + separator - 1.) * DOCK_MENU_GAP
+    2. * DOCK_MENU_PAD + rows * DOCK_MENU_ROW + separator + (rows + separator - 1.) * DOCK_MENU_GAP
 }
 
 /// The hover preview's window cards sit in one row, like Clavis' hover preview.
@@ -305,8 +306,8 @@ pub(crate) fn dock_metrics(
         w,
         h,
     );
-    let (pinned, running, recent) = dock_app_counts(apps);
-    metrics.restrict_overflow(pinned, running, recent);
+    let (pinned_running, pinned_idle, running, recent) = dock_app_counts(apps);
+    metrics.restrict_overflow(pinned_running, pinned_idle, running, recent);
     metrics
 }
 
@@ -346,6 +347,19 @@ pub(crate) fn dock_surface_origin(
 }
 
 /// Returns `(x, y)` in output coordinates.
+/// The centre of the Dock's overflow tile, the point the drawer animates out of.
+pub(crate) fn overflow_tile_center(state: &ViewState, w: f32, h: f32) -> (f32, f32) {
+    let apps = state.dock_apps();
+    let metrics = dock_metrics(state, &apps, w, h);
+    dock_tile_center(
+        state,
+        &metrics,
+        metrics.visible_apps + usize::from(state.prefs.show_launcher),
+        w,
+        h,
+    )
+}
+
 pub(crate) fn dock_tile_center(
     state: &ViewState,
     metrics: &crate::dock_motion::DockMetrics,
@@ -508,10 +522,7 @@ pub(crate) fn folder_tile_center(
     Some(dock_tile_center(state, &metrics, slot, w, h))
 }
 
-pub(crate) fn resolved_folder_layout(
-    state: &ViewState,
-    root: &std::path::Path,
-) -> FolderLayout {
+pub(crate) fn resolved_folder_layout(state: &ViewState, root: &std::path::Path) -> FolderLayout {
     let configured = state
         .dock_folders
         .iter()
@@ -1112,6 +1123,7 @@ pub(crate) fn popup_exit_panel(panel: &Panel) -> bool {
     matches!(
         panel,
         Panel::Tray(_)
+            | Panel::DockOverflow { .. }
             | Panel::Controls
             | Panel::Battery
             | Panel::Recent
@@ -1123,7 +1135,7 @@ pub(crate) fn popup_exit_panel(panel: &Panel) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use ::core::prelude::v1::test;
+    use core::prelude::v1::test;
 
     use super::*;
     use crate::app::testing;
@@ -1178,10 +1190,7 @@ mod tests {
             popup.origin,
             point(px(8.), px(state.prefs.bar_height as f32 + 8.))
         );
-        assert_eq!(
-            popup.size,
-            size(px(260.), px(super::system_menu_height()))
-        );
+        assert_eq!(popup.size, size(px(260.), px(super::system_menu_height())));
         let about = placement(&state, &Panel::About, 1440., 900.);
         let popup = about.popup.expect("the About card reports its popup");
         assert_eq!(
@@ -1261,7 +1270,10 @@ mod tests {
         // clamped to the room below the menu bar.
         let notifications = placement(&state, &Panel::Notifications, 1920., 1080.);
         let popup = notifications.popup.expect("the column rectangle");
-        assert_eq!(popup.size.height, px(1080. * NOTIFICATION_CENTER_HEIGHT_SHARE));
+        assert_eq!(
+            popup.size.height,
+            px(1080. * NOTIFICATION_CENTER_HEIGHT_SHARE)
+        );
         assert_eq!(popup.size.width, px(NOTIFICATION_CENTER_WIDTH));
         for panel in [
             Panel::Controls,
@@ -1494,9 +1506,7 @@ mod tests {
         hover.prefs.dock_hover_thumbnails = false;
         let available = dock_menu_available_width(&hover, 1440., 900.);
         let metrics = dock_menu_metrics(&hover, id, available);
-        let expected = 2. * DOCK_MENU_PAD
-            + 2. * dock_text_card_height()
-            + DOCK_CARD_GAP;
+        let expected = 2. * DOCK_MENU_PAD + 2. * dock_text_card_height() + DOCK_CARD_GAP;
         assert!((metrics.content_height - expected).abs() < 0.01);
         assert!((metrics.width - DOCK_MENU_WIDTH).abs() < 0.01);
         assert!((metrics.card_width - (DOCK_MENU_WIDTH - 2. * DOCK_MENU_PAD)).abs() < 0.01);
@@ -1543,9 +1553,7 @@ mod tests {
         let placement = placement(&state, &Panel::Dock(id.into()), 1440., 900.);
         let popup = placement.popup.expect("the click menu reports its popup");
         assert!(
-            (f32::from(popup.size.height)
-                - (with_recents + DOCK_MENU_BORDER + DOCK_ARROW))
-                .abs()
+            (f32::from(popup.size.height) - (with_recents + DOCK_MENU_BORDER + DOCK_ARROW)).abs()
                 < 0.01
         );
     }

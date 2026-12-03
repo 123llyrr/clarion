@@ -879,7 +879,9 @@ pub(super) async fn run(events: Sender<Event>, commands: Receiver<Command>) -> R
                         .items
                         .get(&id)
                         .filter(|item| {
-                            item.active && item.item.actions.iter().any(|(key, _)| key == &action)
+                            item.active
+                                && (action == "default"
+                                    || item.item.actions.iter().any(|(key, _)| key == &action))
                         })
                         .map(|item| item.owner.clone());
                     if let Some(owner) = owner {
@@ -905,14 +907,27 @@ pub(super) async fn run(events: Sender<Event>, commands: Receiver<Command>) -> R
                         item.menu = menu.clone();
                         let _ = events.try_send(Event::TrayMenu { id, items: menu });
                     } else {
-                        let proxy = Proxy::new(
-                            &connection,
-                            item.owner.as_str(),
-                            item.path.as_str(),
-                            item.interface.as_str(),
-                        )
-                        .await?;
-                        let _: () = proxy.call("Activate", &(x, y)).await?;
+                        let activated = async {
+                            let proxy = Proxy::new(
+                                &connection,
+                                item.owner.as_str(),
+                                item.path.as_str(),
+                                item.interface.as_str(),
+                            )
+                            .await?;
+                            let _: () = proxy.call("Activate", &(x, y)).await?;
+                            Ok::<(), anyhow::Error>(())
+                        }
+                        .await;
+                        if activated.is_err() {
+                            // Indicators that publish no `Activate` still carry a
+                            // menu: open it rather than reporting a failure the
+                            // person cannot act on.
+                            if let Ok(menu) = get_menu(&connection, item).await {
+                                item.menu = menu.clone();
+                                let _ = events.try_send(Event::TrayMenu { id, items: menu });
+                            }
+                        }
                     }
                 }
                 Command::GetMenu(id) => {

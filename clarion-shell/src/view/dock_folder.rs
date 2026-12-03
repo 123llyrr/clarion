@@ -934,7 +934,8 @@ impl ShellView {
         self.folder_drag_layer = true;
         self.folder_fan_closed = false;
         self.folder_fan_closing = None;
-        self.host.update(cx, |host, _| host.folder_drag_layer = true);
+        self.host
+            .update(cx, |host, _| host.folder_drag_layer = true);
         window.set_background_appearance(WindowBackgroundAppearance::Transparent);
         window.refresh();
         cx.notify();
@@ -1330,16 +1331,13 @@ impl ShellView {
                         // position through forwarded events.
                         // A native drag: the compositor routes the pointer, so
                         // other applications can accept the file too.
-                        let icon = crate::file_icons::drag_icon(
-                            Some(&drag.path),
-                            drag_is_dir,
-                            &drag_tags,
-                        )
-                        .map(|(width, height, rgba)| gpui::FileDragIcon {
-                            width,
-                            height,
-                            rgba,
-                        });
+                        let icon =
+                            crate::file_icons::drag_icon(Some(&drag.path), drag_is_dir, &drag_tags)
+                                .map(|(width, height, rgba)| gpui::FileDragIcon {
+                                    width,
+                                    height,
+                                    rgba,
+                                });
                         let native = window.start_file_drag(vec![drag.path.clone()], icon);
                         if native {
                             drag_view.update(cx, |this, cx| this.begin_native_drag(window, cx));
@@ -1561,7 +1559,12 @@ impl ShellView {
             let path = self.themed_glyph_path("go-previous-symbolic", "chevron-left.svg");
             self.glyph_rotated(&path, reveal_glyph, reveal_radians, p)
         } else {
-            self.glyph_rotated(&crate::icons::asset_svg("external-link"), reveal_glyph, reveal_radians, p)
+            self.glyph_rotated(
+                &crate::icons::asset_svg("external-link"),
+                reveal_glyph,
+                reveal_radians,
+                p,
+            )
         };
         overlay = overlay.child(
             div()
@@ -1910,16 +1913,13 @@ impl ShellView {
                     // The popup becomes an invisible fullscreen drag layer so
                     // the preview follows the pointer everywhere; its pointer
                     // events are forwarded to the Dock.
-                    let icon = crate::file_icons::drag_icon(
-                        Some(&drag.path),
-                        drag_is_dir,
-                        &drag_tags,
-                    )
-                    .map(|(width, height, rgba)| gpui::FileDragIcon {
-                        width,
-                        height,
-                        rgba,
-                    });
+                    let icon =
+                        crate::file_icons::drag_icon(Some(&drag.path), drag_is_dir, &drag_tags)
+                            .map(|(width, height, rgba)| gpui::FileDragIcon {
+                                width,
+                                height,
+                                rgba,
+                            });
                     let native = window.start_file_drag(vec![drag.path.clone()], icon);
                     if native {
                         drag_view.update(cx, |this, cx| this.begin_native_drag(window, cx));
@@ -2013,16 +2013,13 @@ impl ShellView {
                 move |drag, _offset, window, cx| {
                     // The grid popup becomes the same invisible fullscreen drag
                     // layer as the fan and list layouts.
-                    let icon = crate::file_icons::drag_icon(
-                        Some(&drag.path),
-                        drag_is_dir,
-                        &drag_tags,
-                    )
-                    .map(|(width, height, rgba)| gpui::FileDragIcon {
-                        width,
-                        height,
-                        rgba,
-                    });
+                    let icon =
+                        crate::file_icons::drag_icon(Some(&drag.path), drag_is_dir, &drag_tags)
+                            .map(|(width, height, rgba)| gpui::FileDragIcon {
+                                width,
+                                height,
+                                rgba,
+                            });
                     let native = window.start_file_drag(vec![drag.path.clone()], icon);
                     if native {
                         drag_view.update(cx, |this, cx| this.begin_native_drag(window, cx));
@@ -2309,4 +2306,30 @@ impl ShellView {
         .on_click(move |_, _, cx| host.update(cx, |host, cx| host.handle(action.clone(), cx)))
         .into_any_element()
     }
+}
+
+/// Split a progress into the two shape parameters the Dock drawer folds with:
+/// the angular spread closes ahead of the radius. The folder fan itself keeps
+/// its own shipped entrance, so this lives beside it for reuse.
+pub(super) fn fan_fold(open: f32) -> (f32, f32) {
+    let open = open.max(0.);
+    (open.powf(0.72), open.powf(1.55))
+}
+
+/// Where a card sits once a fan is folded to `spread`/`reach`: its polar offset
+/// from the anchor shrinks in angle and radius independently.
+pub(super) fn folded_point(
+    anchor: (f32, f32),
+    target: (f32, f32),
+    spread: f32,
+    reach: f32,
+) -> (f32, f32) {
+    let dx = target.0 - anchor.0;
+    let dy = target.1 - anchor.1;
+    let radius = (dx * dx + dy * dy).sqrt() * reach;
+    let theta = dy.atan2(dx) * spread;
+    (
+        anchor.0 + radius * theta.cos(),
+        anchor.1 + radius * theta.sin(),
+    )
 }

@@ -6,8 +6,8 @@ use std::collections::HashMap;
 use gpui::{px, TestAppContext, VisualTestContext};
 
 use super::dock_folder::{
-    fan_capacity, fan_close_progress, fan_extension, fan_extension_center, fan_geometry,
-    fan_label_text_size, fan_open_progress, folder_popup_close_progress,
+    fan_capacity, fan_close_progress, fan_extension, fan_extension_center, fan_fold, fan_geometry,
+    fan_label_text_size, fan_open_progress, folded_point, folder_popup_close_progress,
     folder_popup_progress, rotated_plate_rows,
 };
 use super::*;
@@ -571,12 +571,18 @@ fn folder_popup_unfolds_from_the_top_then_settles() {
 #[test]
 fn folder_popup_zooms_back_into_its_tile() {
     let (start, active) = folder_popup_close_progress(std::time::Duration::ZERO);
-    assert!((start - 1.).abs() < 1e-5, "the closing box starts full: {start}");
+    assert!(
+        (start - 1.).abs() < 1e-5,
+        "the closing box starts full: {start}"
+    );
     assert!(active);
     // The shrink also starts gently instead of dropping away at once.
     let (early, active) = folder_popup_close_progress(std::time::Duration::from_millis(10));
     assert!(active);
-    assert!(early > 0.95, "the box leaves its resting size slowly, got {early}");
+    assert!(
+        early > 0.95,
+        "the box leaves its resting size slowly, got {early}"
+    );
     let (middle, active) = folder_popup_close_progress(std::time::Duration::from_millis(80));
     assert!(active);
     assert!(
@@ -1836,4 +1842,23 @@ fn clicking_the_terminal_card_at_the_root_reveals_the_folder(cx: &mut TestAppCon
     host.read_with(&visual, |host, _| {
         assert!(host.panel.is_none(), "revealing the folder closes the fan");
     });
+}
+
+#[test]
+fn the_fan_folds_its_spread_before_its_radius() {
+    let (spread, reach) = fan_fold(1.);
+    assert!((spread - 1.).abs() < 1e-6, "an open fan keeps its spread");
+    assert!((reach - 1.).abs() < 1e-6, "an open fan keeps its reach");
+    assert_eq!(fan_fold(0.), (0., 0.));
+
+    let (mid_spread, mid_reach) = fan_fold(0.5);
+    assert!(
+        mid_spread > mid_reach,
+        "the cards straighten before they travel home: {mid_spread} vs {mid_reach}"
+    );
+
+    let (x, y) = folded_point((100., 100.), (180., 40.), 0., 0.);
+    assert!((x - 100.).abs() < 1e-3 && (y - 100.).abs() < 1e-3);
+    let (x, y) = folded_point((100., 100.), (180., 40.), 1., 1.);
+    assert!((x - 180.).abs() < 1e-3 && (y - 40.).abs() < 1e-3);
 }

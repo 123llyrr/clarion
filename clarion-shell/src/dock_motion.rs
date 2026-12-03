@@ -124,10 +124,22 @@ fn fit_icon_size(preferred: f32, count: usize, separators: usize, limit: f32) ->
 /// Split the non-pinned slots between running and recent applications.
 /// Running applications win when even they do not fit; a recent application is
 /// never allowed to hide one that is still open.
-fn fit_non_pinned(running: usize, recent: usize, room: usize) -> (usize, usize) {
-    let running = running.min(room);
-    let recent = recent.min(room - running);
-    (running, recent)
+/// Split the row between the four application groups. Open applications —
+/// pinned or not — are seated first, then the recent applications, then the
+/// pinned ones with no windows. Returns the painted counts as
+/// `(visible_pinned, visible_running, visible_recent)`.
+fn fit_app_groups(
+    pinned_running: usize,
+    pinned_idle: usize,
+    running: usize,
+    recent: usize,
+    room: usize,
+) -> (usize, usize, usize) {
+    let open_pinned = pinned_running.min(room);
+    let running = running.min(room - open_pinned);
+    let closed_pinned = pinned_idle.min(room - open_pinned - running);
+    let recent = recent.min(room - open_pinned - running - closed_pinned);
+    (open_pinned + closed_pinned, running, recent)
 }
 
 /// Number of slots that fit inside `limit` at the given icon size, leaving room
@@ -437,46 +449,51 @@ impl DockMetrics {
         }
     }
 
-    /// Recompute the overflow split so the drawer folds only pinned
-    /// applications. Running applications are kept before recent ones, and the
-    /// existing recent applications keep their slots before any pinned
-    /// application that does not fit. The overflow tile is created only when
-    /// pinned applications actually have to fold. The surface size is left
-    /// untouched, so the tray simply recenters when a slot is freed.
+    /// Recompute the overflow split so the drawer opens last. Applications with
+    /// open windows keep their slots whether or not they are pinned, then the
+    /// pinned applications with no windows, and the recent applications take
+    /// what is left — so the recent group is squeezed 3 → 2 → 1 → 0 before a
+    /// single pinned application folds into the drawer. The overflow tile is
+    /// created only when something actually has to fold. The surface size is
+    /// left untouched, so the tray simply recenters when a slot is freed.
     pub fn restrict_overflow(
         &mut self,
-        pinned_apps: usize,
+        pinned_running: usize,
+        pinned_idle: usize,
         running_apps: usize,
         recent_apps: usize,
     ) {
-        let total_apps = self.visible_apps + self.hidden_apps;
-        let pinned_apps = pinned_apps.min(total_apps);
-        let available_non_pinned = total_apps - pinned_apps;
-        let running_apps = running_apps.min(available_non_pinned);
-        let recent_apps = recent_apps.min(available_non_pinned - running_apps);
-
+        let pinned_demand = pinned_running + pinned_idle;
         let without_tile = self.capacity.saturating_sub(self.utilities);
-        let (running, recent) = fit_non_pinned(running_apps, recent_apps, without_tile);
-        if pinned_apps <= without_tile.saturating_sub(running + recent) {
-            // Every pinned application fits without the tile; any remaining
-            // slots stay empty rather than stretching the tray.
-            self.visible_pinned = pinned_apps;
-            self.visible_running = running;
-            self.visible_recent = recent;
-            self.visible_apps = pinned_apps + running + recent;
-            self.hidden_apps = 0;
-        } else {
-            // The pinned group overflows. Fold its tail into the tile and give
-            // the running and recent groups the rest of the row.
+        let (mut pinned, mut running, mut recent) = fit_app_groups(
+            pinned_running,
+            pinned_idle,
+            running_apps,
+            recent_apps,
+            without_tile,
+        );
+        if pinned + running < pinned_demand + running_apps {
+            // A pinned application has to fold, so the tile takes its own slot
+            // and the row is refitted one slot shorter.
             let with_tile = without_tile.saturating_sub(1);
-            let (running, recent) = fit_non_pinned(running_apps, recent_apps, with_tile);
-            let pinned = pinned_apps.min(with_tile.saturating_sub(running + recent));
-            self.visible_pinned = pinned;
-            self.visible_running = running;
-            self.visible_recent = recent;
-            self.visible_apps = pinned + running + recent;
-            self.hidden_apps = pinned_apps - pinned;
+            let (tight_pinned, tight_running, tight_recent) = fit_app_groups(
+                pinned_running,
+                pinned_idle,
+                running_apps,
+                recent_apps,
+                with_tile,
+            );
+            pinned = tight_pinned;
+            running = tight_running;
+            recent = tight_recent;
         }
+        self.visible_pinned = pinned;
+        self.visible_running = running;
+        self.visible_recent = recent;
+        self.visible_apps = pinned + running + recent;
+        // Only applications the person pinned are folded into the drawer; a
+        // recent tile the row cannot hold is simply not painted.
+        self.hidden_apps = pinned_demand + running_apps - (pinned + running);
         self.slot_count = Self::slot_count_for(self.visible_apps, self.hidden_apps, self.utilities);
         self.separator_extra = separator_clearance(self.icon_size);
         self.separator_before = separator_slots(
@@ -680,8 +697,7 @@ pub fn spotlight_pop_progress(elapsed: Duration) -> (f32, bool) {
     let decay = (-DAMPING * FREQUENCY * t).exp();
     let omega = FREQUENCY * (1. - DAMPING * DAMPING).sqrt();
     let angle = omega * t;
-    let value =
-        1. - decay * (angle.cos() + (DAMPING * FREQUENCY / omega) * angle.sin());
+    let value = 1. - decay * (angle.cos() + (DAMPING * FREQUENCY / omega) * angle.sin());
     (value, true)
 }
 
@@ -971,7 +987,7 @@ mod tests {
         // A small pinned group fits entirely, so no drawer is needed even though
         // running and recent applications exist.
         let mut few = full.clone();
-        few.restrict_overflow(8, 2, 3);
+        few.restrict_overflow(0, 8, 2, 3);
         assert_eq!(few.hidden_apps, 0, "a small pinned group never overflows");
         assert!(
             few.visible_apps >= 8,
@@ -981,7 +997,7 @@ mod tests {
 
         // A large pinned group overflows, and only its tail folds away.
         let mut many = full.clone();
-        many.restrict_overflow(45, 0, 0);
+        many.restrict_overflow(0, 45, 0, 0);
         assert!(many.hidden_apps > 0, "the pinned group overflows");
         assert!(
             many.hidden_apps <= 45,
@@ -1003,31 +1019,37 @@ mod tests {
     }
 
     #[test]
-    fn recent_applications_keep_three_slots_when_pinned_applications_overflow() {
-        let mut metrics = DockMetrics::new(60, 64., 1.45, true, true, false, 1280., 800.);
-        let app_room = metrics.capacity - metrics.utilities;
-        metrics.restrict_overflow(45, 0, 3);
-        assert!(metrics.hidden_apps > 0, "the pinned group still overflows");
-        assert_eq!(metrics.visible_pinned + metrics.hidden_apps, 45);
-        assert_eq!(
-            metrics.visible_apps - metrics.visible_pinned,
-            3,
-            "all three recent applications remain in the row"
-        );
-        assert!(
-            metrics.visible_apps + 1 <= app_room,
-            "the overflow tile and the recent group fit the capacity"
-        );
-        assert_eq!(
-            metrics.slot_count,
-            metrics.visible_apps + metrics.utilities + 1
-        );
+    fn recent_slots_are_squeezed_before_the_drawer_opens() {
+        let room = DockMetrics::new(60, 64., 1.45, true, true, false, 1280., 800.);
+        let room = room.capacity - room.utilities;
 
-        // Running applications are preserved before the pinned tail is folded.
+        // One free slot left: the three recents drop to one and nothing folds.
+        let mut tight = DockMetrics::new(60, 64., 1.45, true, true, false, 1280., 800.);
+        tight.restrict_overflow(0, room - 1, 0, 3);
+        assert_eq!(tight.hidden_apps, 0, "no drawer while the row still fits");
+        assert_eq!(tight.visible_recent, 1, "the recent group gives way first");
+
+        // More closed pins than slots: the recents are gone and only then does
+        // the drawer open with the folded closed pins.
+        let mut full = DockMetrics::new(60, 64., 1.45, true, true, false, 1280., 800.);
+        full.restrict_overflow(0, room + 1, 0, 3);
+        assert_eq!(full.visible_recent, 0, "recents squeeze to nothing first");
+        assert!(full.hidden_apps > 0, "the drawer opens once they are gone");
+        assert_eq!(full.visible_pinned + full.hidden_apps, room + 1);
+        assert_eq!(full.slot_count, full.visible_apps + full.utilities + 1);
+
+        // Opened applications never fold, whatever the pinned group does.
         let mut with_running = DockMetrics::new(60, 64., 1.45, true, true, false, 1280., 800.);
-        with_running.restrict_overflow(45, 5, 3);
-        assert_eq!(with_running.visible_apps - with_running.visible_pinned, 8);
-        assert_eq!(with_running.visible_pinned + with_running.hidden_apps, 45);
+        with_running.restrict_overflow(0, room + 1, 5, 3);
+        assert_eq!(
+            with_running.visible_running, 5,
+            "open apps keep their slots"
+        );
+        assert_eq!(with_running.visible_recent, 0);
+        assert_eq!(
+            with_running.visible_pinned + with_running.hidden_apps,
+            room + 1
+        );
         assert_eq!(
             with_running.slot_count,
             with_running.visible_apps + with_running.utilities + 1
@@ -1035,11 +1057,25 @@ mod tests {
     }
 
     #[test]
+    fn open_applications_keep_slots_when_the_pinned_group_overflows() {
+        let mut metrics = DockMetrics::new(60, 64., 1.45, true, true, false, 1280., 800.);
+        let without_tile = metrics.capacity - metrics.utilities;
+        metrics.restrict_overflow(3, 42, 0, 0);
+        assert!(metrics.hidden_apps > 0, "the pinned group still overflows");
+        assert!(
+            metrics.visible_pinned >= 3,
+            "every open pinned application keeps a slot"
+        );
+        assert_eq!(metrics.visible_pinned + metrics.hidden_apps, 45);
+        assert!(metrics.visible_apps + 1 <= without_tile);
+    }
+
+    #[test]
     fn recent_slots_are_only_reserved_for_applications_that_exist() {
         // A short recent list does not leave an empty gap in the row.
         let mut metrics = DockMetrics::new(15, 64., 1.45, true, true, false, 1920., 1080.);
         let capacity = metrics.capacity - metrics.utilities;
-        metrics.restrict_overflow(10, 0, 1);
+        metrics.restrict_overflow(0, 10, 0, 1);
         assert_eq!(metrics.hidden_apps, 0);
         assert_eq!(metrics.visible_pinned, 10);
         assert_eq!(metrics.visible_apps, 11);
@@ -1047,7 +1083,7 @@ mod tests {
 
         // Disabling recent applications leaves the original pinned-only split.
         let mut disabled = DockMetrics::new(60, 64., 1.45, true, true, false, 1280., 800.);
-        disabled.restrict_overflow(45, 0, 0);
+        disabled.restrict_overflow(0, 45, 0, 0);
         assert_eq!(disabled.visible_apps, disabled.visible_pinned);
         assert_eq!(disabled.visible_pinned + disabled.hidden_apps, 45);
     }
@@ -1177,10 +1213,7 @@ mod tests {
         // The soft start holds most of the opacity through the opening
         // frames, which is what makes the close read as a dissolve.
         assert!(popup_exit_progress(Duration::from_millis(26)).0 > 0.95);
-        assert_eq!(
-            popup_exit_progress(Duration::from_millis(260)),
-            (0., false)
-        );
+        assert_eq!(popup_exit_progress(Duration::from_millis(260)), (0., false));
         // The release timer fires after this point: the last painted frame is
         // transparent, so the surface is not cut off mid-fade.
         assert_eq!(popup_exit_progress(Duration::from_secs(1)), (0., false));
@@ -1191,13 +1224,9 @@ mod tests {
         assert_eq!(spotlight_pop_progress(Duration::ZERO), (0., true));
         let (mut peak, mut previous) = (0_f32, 0_f32);
         for milliseconds in 0..600 {
-            let (value, running) =
-                spotlight_pop_progress(Duration::from_millis(milliseconds));
+            let (value, running) = spotlight_pop_progress(Duration::from_millis(milliseconds));
             if milliseconds < 550 {
-                assert!(
-                    running,
-                    "the pop still owns the frame at {milliseconds}ms"
-                );
+                assert!(running, "the pop still owns the frame at {milliseconds}ms");
             }
             peak = peak.max(value);
             assert!(
@@ -1287,7 +1316,7 @@ mod tests {
     fn folders_are_utilities_between_overflow_and_trash() {
         let mut metrics =
             DockMetrics::with_folders(3, 48., 1.45, true, true, 2, false, 1440., 900.);
-        metrics.restrict_overflow(3, 0, 0);
+        metrics.restrict_overflow(0, 3, 0, 0);
         assert_eq!(metrics.folder_count, 2);
         assert_eq!(metrics.slot_count, 1 + 3 + 2 + 1);
         assert_eq!(dock_slot_kind(&metrics, 1, 0), DockSlotKind::Launcher);
@@ -1303,7 +1332,7 @@ mod tests {
     fn folders_are_kept_before_apps_overflow() {
         let mut metrics =
             DockMetrics::with_folders(60, 64., 1.45, true, true, 8, false, 1280., 800.);
-        metrics.restrict_overflow(60, 0, 0);
+        metrics.restrict_overflow(0, 60, 0, 0);
         assert_eq!(metrics.folder_count, 8);
         assert_eq!(metrics.visible_apps + metrics.hidden_apps, 60);
         assert_eq!(metrics.slot_count, metrics.visible_apps + 8 + 2 + 1);
@@ -1313,7 +1342,7 @@ mod tests {
     fn separators_add_clearance_on_both_sides_without_changing_row_gap() {
         let mut metrics =
             DockMetrics::with_folders(3, 48., 1.45, true, true, 1, false, 1440., 900.);
-        metrics.restrict_overflow(3, 0, 0);
+        metrics.restrict_overflow(0, 3, 0, 0);
         let slots = metrics.samples(None, 0.);
         let folder_slot = 1 + metrics.visible_apps;
         let before = &slots[folder_slot - 1];

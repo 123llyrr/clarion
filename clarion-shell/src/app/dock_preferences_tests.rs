@@ -872,7 +872,6 @@ fn acting_on_a_dock_menu_item_dismisses_the_menu(cx: &mut TestAppContext) {
     }
 }
 
-
 #[gpui::test]
 fn an_idle_prefetch_keeps_its_window_frames_warm(cx: &mut TestAppContext) {
     use crate::thumbnails::Event;
@@ -1333,7 +1332,9 @@ fn hovering_a_dock_app_opens_its_window_menu(cx: &mut TestAppContext) {
 
     // Moving the pointer off the tile keeps the card up but releases the
     // magnified icon.
-    host.update(cx, |host, cx| host.handle(Action::DockPreviewTile(false), cx));
+    host.update(cx, |host, cx| {
+        host.handle(Action::DockPreviewTile(false), cx)
+    });
     cx.run_until_parked();
     host.read_with(cx, |host, _| {
         assert!(!host.dock_hover_tile);
@@ -1342,7 +1343,9 @@ fn hovering_a_dock_app_opens_its_window_menu(cx: &mut TestAppContext) {
             "leaving the tile does not close the preview"
         );
     });
-    host.update(cx, |host, cx| host.handle(Action::DockPreviewTile(true), cx));
+    host.update(cx, |host, cx| {
+        host.handle(Action::DockPreviewTile(true), cx)
+    });
     cx.run_until_parked();
     host.read_with(cx, |host, _| assert!(host.dock_hover_tile));
 
@@ -1476,4 +1479,85 @@ fn thumbnail_frames_fill_the_cache_and_stale_frames_are_dropped(cx: &mut TestApp
         assert!(host.thumbnails_unavailable);
         assert!(!host.thumbnails.contains_key(&42));
     });
+}
+
+#[test]
+fn open_applications_stay_in_the_row_when_the_dock_folds() {
+    let mut apps: Vec<super::DockApp> = (0..12)
+        .map(|index| super::DockApp {
+            id: format!("pinned-{index}.desktop"),
+            name: format!("Pinned {index}"),
+            icon: None,
+            windows: if index >= 9 {
+                vec![window()]
+            } else {
+                Vec::new()
+            },
+            pinned: true,
+        })
+        .collect();
+    apps.push(super::DockApp {
+        id: "recent.desktop".into(),
+        name: "Recent".into(),
+        icon: None,
+        windows: Vec::new(),
+        pinned: false,
+    });
+
+    let counts = super::dock_app_counts(&apps);
+    assert_eq!(counts, (3, 9, 0, 1), "three open and nine closed pins");
+    let mut metrics =
+        crate::dock_motion::DockMetrics::new(apps.len(), 64., 1.45, true, true, false, 640., 700.);
+    metrics.restrict_overflow(counts.0, counts.1, counts.2, counts.3);
+    assert!(
+        metrics.hidden_apps > 0,
+        "the row is too short for every pin"
+    );
+
+    let visible: Vec<String> = super::dock_display_apps(&apps, &metrics)
+        .iter()
+        .map(|app| app.id.clone())
+        .collect();
+    let hidden = super::dock_hidden_apps(&apps, &metrics);
+    assert_eq!(hidden.len(), metrics.hidden_apps);
+
+    for index in 9..12 {
+        let id = format!("pinned-{index}.desktop");
+        assert!(
+            visible.contains(&id),
+            "the open application {id} keeps its slot"
+        );
+        assert!(
+            !hidden.contains(&id),
+            "the open application {id} never folds"
+        );
+    }
+    assert!(
+        hidden.iter().all(|id| id != "pinned-11.desktop"),
+        "the open tail of the pinned group stays visible"
+    );
+    assert!(
+        hidden.iter().any(|id| id.starts_with("pinned-")),
+        "a closed pinned application is what the drawer holds"
+    );
+}
+
+#[gpui::test]
+fn a_notification_click_brings_the_running_application_back(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    let host = cx
+        .update(|cx| testing::test_host(cx, fixture.catalog.clone(), fixture.environment.clone()));
+    let (backend, received) = super::backend::Backend::test_channel(8);
+    host.update(cx, |host, _| host.backend = backend);
+    host.update(cx, |host, cx| {
+        host.desktop.windows = vec![window()];
+        host.focus_app_named("beta", cx);
+    });
+    cx.run_until_parked();
+    match received.try_recv().expect("the click focuses a window") {
+        super::backend::Command::Action(super::CoreAction::FocusWindow { id }) => {
+            assert_eq!(id, 42, "the running window is brought back, not relaunched");
+        }
+        command => panic!("a notification click did not focus the app: {command:?}"),
+    }
 }

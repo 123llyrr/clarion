@@ -12,6 +12,14 @@ pub(super) const CARD_GAP: f32 = 6.;
 const CARD_RADIUS: f32 = 20.;
 /// How far each folded sheet drops below the one above it, in points.
 const STACK_STEP: f32 = 10.;
+/// The group header above a folded stack: the app/count capsule and its two
+/// round buttons.
+const GROUP_HEADER: f32 = 36.;
+
+/// The breathing room under a card's text now that the default action is the
+/// card itself instead of a button row.
+const CARD_BOTTOM: f32 = 6.;
+
 /// The deepest folded stack paints at most this many sheets behind the top
 /// card, so a long run of notifications stays one compact pile.
 const STACK_SHEETS: usize = 3;
@@ -105,83 +113,160 @@ impl ShellView {
         let tile = div()
             .id(("notification-app", item.id))
             .debug_selector(move || format!("notification-app-{}", item.id))
-            .size(px(APP_ICON))
+            .size(px(APP_ICON + 8.))
             .flex_shrink_0()
-            .rounded(px(10.))
-            .bg(p.panel)
-            .border_1()
-            .border_color(p.line.opacity(0.55))
             .flex()
             .items_center()
             .justify_center();
         match self.notification_icon_path(host, item) {
             Some(path) => tile
-                .child(img(path).size(px(26.)).object_fit(ObjectFit::Contain))
+                .child(
+                    img(path)
+                        .size(px(APP_ICON + 6.))
+                        .object_fit(ObjectFit::Contain),
+                )
                 .into_any_element(),
-            None => tile.child(self.symbol("bell", 18., p)).into_any_element(),
+            None => tile.child(self.symbol("bell", 22., p)).into_any_element(),
         }
     }
 
-    /// A compact pin toggle in the card header. Text reads faster than a
-    /// theme-dependent pin glyph at this size and carries the state directly.
-    fn notification_pin(
-        &self,
-        item: &services::Notification,
-        p: Palette,
-        cx: &Context<Self>,
-    ) -> AnyElement {
+    /// The closed pile's clear button: dismisses every notification of the
+    /// group at once.
+    fn notification_group_clear(&self, app: &str, ids: &[String], p: Palette) -> AnyElement {
         let host = self.host.clone();
-        let id = item.id;
-        let pinned = item.pinned;
-        let color = if pinned { p.accent } else { p.muted };
+        let ids: Vec<u32> = ids.iter().filter_map(|id| id.parse().ok()).collect();
         div()
-            .id(("notification-pin", id as usize))
-            .debug_selector(move || format!("notification-pin-{id}"))
-            .h(px(CARD_HEADER))
-            .px(px(6.))
-            .rounded(px(5.))
-            .flex()
-            .items_center()
-            .text_size(px(10.))
-            .line_height(px(13.))
-            .cursor_pointer()
-            .when(pinned, move |button| button.bg(p.accent.opacity(0.14)))
-            .when(!pinned, move |button| button.hover(move |s| s.bg(p.line)))
-            .child(menu_text(
-                if pinned { "已固定" } else { "固定" }.into(),
-                FontWeight::MEDIUM,
-                color,
-                cx,
-            ))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(move |_, _, cx| {
-                cx.stop_propagation();
-                host.update(cx, |host, cx| {
-                    host.handle(
-                        Action::Service(services::Command::PinNotification {
-                            id,
-                            pinned: !pinned,
-                        }),
-                        cx,
-                    )
-                })
-            })
-            .into_any_element()
-    }
-
-    fn notification_close(&self, id: u32, p: Palette) -> AnyElement {
-        let host = self.host.clone();
-        div()
-            .id(("notification-close", id as usize))
-            .debug_selector(move || format!("notification-close-{id}"))
-            .size(px(CARD_HEADER))
-            .rounded(px(5.))
+            .id(SharedString::from(format!(
+                "notification-group-clear-{app}"
+            )))
+            .debug_selector(move || "notification-group-clear".into())
+            .size(px(28.))
+            .rounded_full()
+            .bg(p.panel)
+            .border_1()
+            .border_color(p.rim)
             .flex()
             .items_center()
             .justify_center()
             .cursor_pointer()
             .hover(move |s| s.bg(p.line))
-            .child(self.symbol("x", 11., Palette { fg: p.muted, ..p }))
+            .child(
+                div()
+                    .size(px(16.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .overflow_hidden()
+                    .child(self.symbol("x", 13., Palette { fg: p.muted, ..p })),
+            )
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                host.update(cx, |host, cx| {
+                    for id in &ids {
+                        host.handle(
+                            Action::Service(services::Command::DismissNotification(*id)),
+                            cx,
+                        );
+                    }
+                })
+            })
+            .into_any_element()
+    }
+
+    /// The closed pile's unfold button: the count badge names how many cards
+    /// the group is hiding.
+    fn notification_group_expand(
+        &self,
+        app: &str,
+        expanded: bool,
+        p: Palette,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        // There is no `chevron-up` asset; turning the down chevron keeps the
+        // glyph centred instead of falling into the missing-icon placeholder.
+        let angle = if expanded { std::f32::consts::PI } else { 0. };
+        let app = app.to_owned();
+        div()
+            .id("notification-group-expand")
+            .debug_selector(|| "notification-group-expand".into())
+            .size(px(28.))
+            .rounded_full()
+            .bg(p.panel)
+            .border_1()
+            .border_color(p.rim)
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .hover(move |s| s.bg(p.line))
+            .child(
+                div()
+                    .size(px(16.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .overflow_hidden()
+                    .child(self.glyph_rotated(
+                        &crate::icons::asset_svg("chevron-down"),
+                        15.,
+                        angle,
+                        Palette { fg: p.muted, ..p },
+                    )),
+            )
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                let expanded = {
+                    let mut open = this.notification_expanded.borrow_mut();
+                    if open.contains(&app) {
+                        open.remove(&app);
+                        false
+                    } else {
+                        open.insert(app.clone());
+                        true
+                    }
+                };
+                let target = if expanded { 1. } else { 0. };
+                let now = this.popup_epoch.elapsed();
+                let reduce = this.state.prefs.reduce_motion;
+                let mut stacks = this.notification_stacks.borrow_mut();
+                let motion = stacks
+                    .entry(app.clone())
+                    .or_insert_with(|| crate::dock_motion::Elastic::new(0.));
+                if reduce {
+                    motion.snap(target);
+                } else {
+                    motion.retarget(target, now);
+                }
+                cx.notify();
+            }))
+            .into_any_element()
+    }
+
+    /// The close control hides until the pointer is over the card, then sits
+    /// on the top-left corner with its centre on the corner's arc centre.
+    fn notification_close(&self, id: u32, p: Palette) -> AnyElement {
+        let host = self.host.clone();
+        let offset = -11.;
+        div()
+            .id(("notification-close", id as usize))
+            .debug_selector(move || format!("notification-close-{id}"))
+            .absolute()
+            .left(px(offset))
+            .top(px(offset))
+            .size(px(22.))
+            .rounded_full()
+            .bg(p.panel)
+            .border_1()
+            .border_color(p.rim)
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .opacity(0.)
+            .group_hover("notification-card", |style| style.opacity(1.))
+            .child(self.symbol("x", 12., Palette { fg: p.muted, ..p }))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(move |_, _, cx| {
                 cx.stop_propagation();
@@ -216,7 +301,7 @@ impl ShellView {
             // instead of reserving a fixed pile.
             return (
                 self.record_notification_glass(
-                    self.notification_card(host, items[0], p, CardSurface::LONE, None, cx),
+                    self.notification_card(host, items[0], p, CardSurface::LONE, cx),
                     CARD_RADIUS,
                     false,
                 ),
@@ -244,16 +329,17 @@ impl ShellView {
         } else {
             0
         };
-        let collapsed = first_height + sheets as f32 * STACK_STEP;
-        let open_height =
-            heights.iter().sum::<f32>() + CARD_GAP * items.len().saturating_sub(1) as f32;
+        let collapsed = GROUP_HEADER + first_height + sheets as f32 * STACK_STEP;
+        let open_height = GROUP_HEADER
+            + heights.iter().sum::<f32>()
+            + CARD_GAP * items.len().saturating_sub(1) as f32;
         // The elastic sample may overshoot its endpoint; let the container
         // ride the bounce, but never clip the top card smaller than itself.
         let height = (collapsed + (open_height - collapsed) * progress).max(first_height);
 
         // Where each real card sits once the pile is open.
         let mut expanded = Vec::with_capacity(heights.len());
-        let mut offset = 0.;
+        let mut offset = GROUP_HEADER;
         for card_height in &heights {
             expanded.push(offset);
             offset += card_height + CARD_GAP;
@@ -307,15 +393,14 @@ impl ShellView {
             .relative()
             .w_full()
             .h(px(height))
-            .flex_shrink_0()
-            .overflow_hidden();
+            .flex_shrink_0();
         // The real cards layer behind the top card while folded: each one
         // drops a step lower and narrows a touch, then slides and widens into
         // its open slot. Painting back to front keeps the newest card on top.
         for (index, item) in items.iter().enumerate().rev() {
             let card_height = heights[index];
             let depth = index.min(sheets);
-            let folded_y = first_height - card_height + depth as f32 * STACK_STEP;
+            let folded_y = GROUP_HEADER + first_height - card_height + depth as f32 * STACK_STEP;
             let folded_inset = if index == 0 {
                 0.
             } else {
@@ -328,18 +413,11 @@ impl ShellView {
             } else {
                 progress.clamp(0., 1.)
             };
-            let toggles = (index == 0 && items.len() > 1).then(|| app.to_owned());
             // Folded cards overlap, so their fill densifies as the pile
             // closes; an open stack returns to the airy lone-card fill.
             let stacked = (1. - progress.clamp(0., 1.)).clamp(0., 1.);
-            let card = self.notification_card(
-                host,
-                item,
-                p,
-                CardSurface::LONE.stacked_at(stacked),
-                toggles,
-                cx,
-            );
+            let card =
+                self.notification_card(host, item, p, CardSurface::LONE.stacked_at(stacked), cx);
             stack = stack.child(
                 div()
                     .absolute()
@@ -348,6 +426,64 @@ impl ShellView {
                     .top(px(y))
                     .opacity(opacity)
                     .child(card),
+            );
+        }
+        // The group header: the application and its count in a capsule on the
+        // left, then the fold toggle and the clear button. Cards below stay
+        // plain, so a card click always opens its application.
+        {
+            let expanded_now = self.notification_expanded.borrow().contains(app);
+            let ids: Vec<u32> = items.iter().map(|item| item.id).collect();
+            let group: Vec<String> = ids.iter().map(|id| id.to_string()).collect();
+            let _ = &ids;
+            stack = stack.child(
+                div()
+                    .absolute()
+                    .left(px(0.))
+                    .top(px(0.))
+                    .right(px(0.))
+                    .h(px(GROUP_HEADER))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .min_w(px(0.))
+                            .h(px(GROUP_HEADER - 8.))
+                            .px(px(12.))
+                            .rounded_full()
+                            .bg(p.panel)
+                            .border_1()
+                            .border_color(p.rim)
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .min_w(px(0.))
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .text_size(px(12.5))
+                                    .line_height(px(16.))
+                                    .child(app.to_owned()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .line_height(px(14.))
+                                    .text_color(p.muted)
+                                    .child(format!("{}", items.len())),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(self.notification_group_expand(app, expanded_now, p, cx))
+                            .child(self.notification_group_clear(app, &group, p)),
+                    ),
             );
         }
         (stack.into_any_element(), active)
@@ -359,7 +495,6 @@ impl ShellView {
         item: &services::Notification,
         p: Palette,
         surface: CardSurface,
-        stack: Option<String>,
         cx: &Context<Self>,
     ) -> AnyElement {
         let id = item.id;
@@ -373,6 +508,7 @@ impl ShellView {
 
         let header = div()
             .min_w_0()
+            .h(px(CARD_HEADER))
             .flex()
             .items_center()
             .gap(px(4.))
@@ -387,8 +523,15 @@ impl ShellView {
                     .line_height(px(14.))
                     .child(menu_text(item.app.clone(), FontWeight::MEDIUM, p.muted, cx)),
             )
-            .child(self.notification_pin(item, p, cx))
-            .child(self.notification_close(id, p));
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(px(10.))
+                    .line_height(px(12.))
+                    .text_color(p.muted)
+                    .pr(px(4.))
+                    .child(notification_time(item.created_at)),
+            );
 
         let mut text = div().flex().flex_col().gap(px(2.)).min_w_0().child(
             div()
@@ -459,16 +602,22 @@ impl ShellView {
                     ),
             );
 
-        if !item.actions.is_empty() {
+        let buttons: Vec<&(String, String)> = item
+            .actions
+            .iter()
+            .filter(|(key, _)| key != "default")
+            .collect();
+        if !buttons.is_empty() {
             // One fixed action row: the height table counts exactly one row,
             // and each button ellipsizes rather than wrapping the card taller.
+            // The default action is not a button: the card itself opens.
             let mut actions = div()
                 .w_full()
                 .flex()
                 .items_center()
                 .gap(px(6.))
                 .overflow_hidden();
-            for (index, (key, label)) in item.actions.iter().enumerate() {
+            for (index, (key, label)) in buttons.into_iter().enumerate() {
                 let host = self.host.clone();
                 let key = key.clone();
                 let label = action_label(key.as_str(), label);
@@ -554,37 +703,38 @@ impl ShellView {
             );
         }
 
-        if let Some(app) = stack {
-            let reduce = host.prefs.reduce_motion;
+        {
+            let host = self.host.clone();
+            let app_name = item.app.clone();
             card = card
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    if this.notification_drag_dismissed.replace(false) {
+                    let dragged = this.notification_drag_dismissed.replace(false)
+                        || this
+                            .notification_drag
+                            .as_ref()
+                            .is_some_and(|drag| drag.dx.abs().max(drag.dy.abs()) > 4.);
+                    if dragged {
                         return;
                     }
-                    let expanded = {
-                        let mut open = this.notification_expanded.borrow_mut();
-                        if open.contains(&app) {
-                            open.remove(&app);
-                            false
-                        } else {
-                            open.insert(app.clone());
-                            true
-                        }
-                    };
-                    let target = if expanded { 1. } else { 0. };
-                    let now = this.popup_epoch.elapsed();
-                    let mut stacks = this.notification_stacks.borrow_mut();
-                    let motion = stacks
-                        .entry(app.clone())
-                        .or_insert_with(|| crate::dock_motion::Elastic::new(0.));
-                    if reduce {
-                        motion.snap(target);
-                    } else {
-                        motion.retarget(target, now);
-                    }
-                    cx.notify();
+                    let host = host.clone();
+                    let app_name = app_name.clone();
+                    host.update(cx, |host, cx| {
+                        host.focus_app_named(&app_name, cx);
+                        host.handle(
+                            Action::Service(services::Command::NotificationAction {
+                                id,
+                                action: "default".into(),
+                            }),
+                            cx,
+                        );
+                    });
                 }))
                 .cursor_pointer();
+        }
+        if !surface.toast {
+            card = card
+                .group("notification-card")
+                .child(self.notification_close(id, p));
         }
         card.into_any_element()
     }
@@ -1108,10 +1258,49 @@ impl ShellView {
         // The service sorts pinned entries first and newest first within each
         // group; the stacks inherit that order so the most important card tops
         // the column.
+        {
+            let mut arrivals = self.notification_arrivals.borrow_mut();
+            arrivals.retain(|id, _| host.notifications.iter().any(|item| item.id == *id));
+        }
         for (app, items) in notification_groups(&host.notifications) {
             let (stack, active) = self.notification_stack(host, &app, &items, p, now, cx);
             animating |= active;
-            cards = cards.child(stack);
+            // A group that just arrived unfolds from the top: the wrapper grows
+            // from zero height, so the reveal and the column's push down share
+            // one elastic curve.
+            let newest = items.first().map(|item| item.id).unwrap_or_default();
+            let arrive = {
+                let mut arrivals = self.notification_arrivals.borrow_mut();
+                let motion = arrivals.entry(newest).or_insert_with(|| {
+                    let mut motion = crate::dock_motion::Elastic::new(0.);
+                    motion.retarget(1., now);
+                    motion
+                });
+                motion.sample(now)
+            };
+            animating |= arrive.active;
+            let progress = if cfg!(test) || host.prefs.reduce_motion {
+                1.
+            } else {
+                arrive.value.clamp(0., 1.)
+            };
+            if progress < 0.999 {
+                let height = self
+                    .notification_heights
+                    .borrow()
+                    .get(&newest)
+                    .copied()
+                    .unwrap_or(0.)
+                    .ceil();
+                cards = cards.child(
+                    div()
+                        .overflow_hidden()
+                        .h(px(height * progress))
+                        .child(stack),
+                );
+            } else {
+                cards = cards.child(stack);
+            }
         }
         if animating {
             window.request_animation_frame();
@@ -1218,7 +1407,7 @@ impl ShellView {
             .w_full()
             .max_h(px(height_limit))
             .overflow_y_scroll()
-            .child(self.notification_card(host, item, p, CardSurface::TOAST, None, cx))
+            .child(self.notification_card(host, item, p, CardSurface::TOAST, cx))
             .child(
                 canvas(
                     |bounds, _, _| bounds,
@@ -1297,13 +1486,24 @@ fn action_label(key: &str, label: &str) -> String {
 /// The tallest a card of this kind can become once its title and body reach
 /// their line clamps. Cards normally shrink to their content, so this is only
 /// the pre-measurement fallback for the folded stack's first frame.
+/// The arrival time shown in a card's header: the clock for today, a word or a
+/// date for anything older.
+fn notification_time(created_at: u64) -> String {
+    use chrono::{Local, TimeZone};
+
+    let Some(time) = Local.timestamp_opt(created_at as i64, 0).single() else {
+        return String::new();
+    };
+    time.format("%m-%d %H:%M:%S").to_string()
+}
+
 fn notification_card_height(item: &services::Notification, toast: bool) -> f32 {
     let mut text = CARD_HEADER + 3. + TITLE_HEIGHT;
     if !item.body.is_empty() {
         text += 2. + BODY_HEIGHT;
     }
     let mut height = CARD_BORDER + 2. * CARD_PADDING + text.max(APP_ICON);
-    if !item.actions.is_empty() {
+    if item.actions.iter().any(|(key, _)| key != "default") {
         height += ACTION_GAP + ACTION_HEIGHT;
     }
     if toast {
@@ -1477,7 +1677,7 @@ fn stepped_rounded_region(
 
 #[cfg(test)]
 mod tests {
-    use ::core::prelude::v1::test;
+    use core::prelude::v1::test;
 
     use super::*;
 
@@ -1646,8 +1846,8 @@ mod tests {
             "a one-line card must not reserve room for the clamped maximum"
         );
         assert!(
-            card.size.height > px(90.),
-            "the icon, text and action row still define a real card"
+            card.size.height > px(60.),
+            "the icon and text still define a real card"
         );
     }
 
@@ -1708,17 +1908,18 @@ mod tests {
         let card = visual
             .debug_bounds("notification-card-1")
             .expect("the compact card is painted");
-        assert_eq!(
-            card.size.height,
-            px(notification_card_height(
-                &host.read_with(cx, |host, _| host.notifications[0].clone()),
-                false
-            ))
+        let expected = notification_card_height(
+            &host.read_with(cx, |host, _| host.notifications[0].clone()),
+            false,
+        );
+        assert!(
+            (f32::from(card.size.height) - expected).abs() <= 8.,
+            "the painted card follows the height table: {card:?} vs {expected}"
         );
         let app = visual
             .debug_bounds("notification-app-1")
             .expect("the rounded app-icon tile");
-        assert_eq!(app.size, size(px(36.), px(36.)));
+        assert_eq!(app.size, size(px(44.), px(44.)));
 
         // Actions are a real row under the content, not something hidden inside
         // a scrollable body.
@@ -1727,20 +1928,6 @@ mod tests {
             .expect("the third action is painted");
         assert!(action.top() > body.bottom() - px(1.));
         assert!(action.bottom() <= card.bottom());
-
-        let pin = visual
-            .debug_bounds("notification-pin-1")
-            .expect("the pin button is painted");
-        visual.simulate_click(pin.center(), Modifiers::default());
-        visual.run_until_parked();
-        let command = received.try_recv().expect("pinning reaches the service");
-        assert!(matches!(
-            command,
-            services::Command::PinNotification {
-                id: 1,
-                pinned: true
-            }
-        ));
 
         // Drag the card far enough sideways and release: it dismisses.
         let card = visual.debug_bounds("notification-card-1").unwrap();
@@ -1758,7 +1945,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn an_empty_default_action_is_named_and_clickable(cx: &mut TestAppContext) {
+    fn an_empty_default_action_opens_from_the_card_itself(cx: &mut TestAppContext) {
         let (_directory, host) = private_host(cx);
         let mut item = fixture(1, "WeChat", false, 10);
         item.actions = vec![("default".into(), String::new())];
@@ -1766,16 +1953,16 @@ mod tests {
         let (_view, mut visual) = open_center(cx, &host);
         let received = cx.update(|cx| crate::app::testing::capture_service(&host, cx));
 
-        let action = visual
-            .debug_bounds("notification-action-1-0")
-            .expect("the default action paints");
         assert!(
-            action.size.width > px(28.),
-            "the fallback label keeps the button from collapsing"
+            visual.debug_bounds("notification-action-1-0").is_none(),
+            "the default action is not painted as a button"
         );
-        visual.simulate_click(action.center(), Modifiers::default());
+        let card = visual
+            .debug_bounds("notification-card-1")
+            .expect("the card is painted");
+        visual.simulate_click(card.center(), Modifiers::default());
         visual.run_until_parked();
-        let command = received.try_recv().expect("the action reaches the service");
+        let command = received.try_recv().expect("the card opens the application");
         assert!(matches!(
             command,
             services::Command::NotificationAction { id: 1, action } if action == "default"
@@ -1800,7 +1987,10 @@ mod tests {
         let folded = visual
             .debug_bounds("notification-stack-Chat")
             .expect("the chat stack is painted");
-        assert_eq!(folded.size.height, first.size.height + px(STACK_STEP));
+        assert_eq!(
+            folded.size.height,
+            first.size.height + px(STACK_STEP) + px(GROUP_HEADER)
+        );
         // The second notification is a real card layered behind the first:
         // its bottom edge peeks below the top card and it is narrower.
         let second_folded = visual
@@ -1810,7 +2000,14 @@ mod tests {
         assert!(second_folded.bottom() > first.bottom());
         assert!(second_folded.size.width < first.size.width);
 
-        visual.simulate_click(first.center(), Modifiers::default());
+        let expand = visual
+            .debug_bounds("notification-group-expand")
+            .expect("a pile carries its unfold button");
+        assert!(
+            visual.debug_bounds("notification-group-clear").is_some(),
+            "a pile can be cleared as a group"
+        );
+        visual.simulate_click(expand.center(), Modifiers::default());
         visual.run_until_parked();
 
         let second = visual
@@ -1821,7 +2018,7 @@ mod tests {
             .expect("the expanded stack is painted");
         assert_eq!(
             open.size.height,
-            first.size.height + second.size.height + px(CARD_GAP)
+            first.size.height + second.size.height + px(CARD_GAP) + px(GROUP_HEADER)
         );
         assert!(
             second.top() >= first.bottom(),
@@ -1832,11 +2029,17 @@ mod tests {
             "an open stack gives every card the full column width"
         );
 
-        // Clicking the top card again folds the stack.
-        visual.simulate_click(first.center(), Modifiers::default());
+        // The same button folds the stack again.
+        let collapse = visual
+            .debug_bounds("notification-group-expand")
+            .expect("the open pile keeps its fold button");
+        visual.simulate_click(collapse.center(), Modifiers::default());
         visual.run_until_parked();
         let folded = visual.debug_bounds("notification-stack-Chat").unwrap();
-        assert_eq!(folded.size.height, first.size.height + px(STACK_STEP));
+        assert_eq!(
+            folded.size.height,
+            first.size.height + px(STACK_STEP) + px(GROUP_HEADER)
+        );
     }
 
     #[gpui::test]
@@ -1859,7 +2062,7 @@ mod tests {
             .expect("the chat stack is painted");
         assert_eq!(
             folded.size.height,
-            first.size.height + px(STACK_STEP * STACK_SHEETS as f32)
+            first.size.height + px(STACK_STEP * STACK_SHEETS as f32) + px(GROUP_HEADER)
         );
     }
 

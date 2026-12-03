@@ -136,6 +136,12 @@ struct PaletteGlyph {
     to: PathBuf,
     progress: crate::dock_motion::Motion,
 }
+/// How far the tray has unfolded, so the extra icons and the arrow travel
+/// together instead of jumping.
+struct TrayFold {
+    motion: crate::dock_motion::Motion,
+    target: f32,
+}
 /// A notification card being dragged towards dismissal: the pointer origin
 /// and the live offset, so the card follows the finger until the release.
 struct NotificationDrag {
@@ -216,6 +222,7 @@ pub struct ShellView {
     /// with the command under the keyboard, so either side is an arbitrary
     /// icon rather than one fixed pair.
     palette_glyph: Option<PaletteGlyph>,
+    tray_fold: Option<TrayFold>,
     /// The clock `popup_motion` samples against, captured at view creation so
     /// tests can settle the ride by snapping instead of racing real time.
     popup_epoch: std::time::Instant,
@@ -270,6 +277,9 @@ pub struct ShellView {
     /// id. Cards size to their content, so the folded stack reads the real
     /// layout height instead of a table of section sizes.
     notification_heights: std::rc::Rc<RefCell<HashMap<u32, f32>>>,
+    /// How far each arriving group has grown into the column, keyed by its
+    /// newest notification.
+    notification_arrivals: std::rc::Rc<RefCell<HashMap<u32, crate::dock_motion::Elastic>>>,
     /// Set when a drag dismissed a card, so the release is not also a click
     /// that toggles its stack.
     notification_drag_dismissed: std::cell::Cell<bool>,
@@ -778,6 +788,7 @@ impl ShellView {
             popup_motion: None,
             launchpad_slide: None,
             palette_glyph: None,
+            tray_fold: None,
             popup_epoch: std::time::Instant::now(),
             folder_zoom_out: None,
             popup_exit_at: None,
@@ -795,6 +806,7 @@ impl ShellView {
             notification_stacks: Default::default(),
             notification_expanded: Default::default(),
             notification_heights: Default::default(),
+            notification_arrivals: Default::default(),
             notification_drag_dismissed: Default::default(),
             calendar_month: Default::default(),
             calendar_day: Default::default(),
@@ -1001,12 +1013,8 @@ impl ShellView {
         let rim = 2.;
         Some(Bounds::new(
             point(
-                popup.origin.x + popup.size.width
-                    - px(rim + spotlight::ACTION_CARD_INSET)
-                    - px(w),
-                popup.origin.y + popup.size.height
-                    - px(rim + spotlight::ACTION_MENU_GAP)
-                    - px(h),
+                popup.origin.x + popup.size.width - px(rim + spotlight::ACTION_CARD_INSET) - px(w),
+                popup.origin.y + popup.size.height - px(rim + spotlight::ACTION_MENU_GAP) - px(h),
             ),
             size(px(w), px(h)),
         ))
@@ -1182,9 +1190,9 @@ impl ShellView {
             let hash: [u8; 32] = Sha256::digest(bytes).into();
             let key = format!("media-art:{}", icon_key(&hash));
             keep.insert(key.clone());
-            self.image_cache.entry(key).or_insert_with(|| {
-                Arc::new(Image::from_bytes(ImageFormat::Png, bytes.clone()))
-            });
+            self.image_cache
+                .entry(key)
+                .or_insert_with(|| Arc::new(Image::from_bytes(ImageFormat::Png, bytes.clone())));
         }
         // Menu rows carry their owner's device icons as bytes; key them by
         // content so a renaming tree still hits the same decoded image.
@@ -1347,13 +1355,16 @@ impl ShellView {
         }
     }
     fn symbol(&self, name: &str, size: f32, p: Palette) -> AnyElement {
+        self.symbol_rotated(name, size, 0., p)
+    }
+    fn symbol_rotated(&self, name: &str, size: f32, angle: f32, p: Palette) -> AnyElement {
         // UI glyphs prefer the desktop theme's symbolic icon so the shell's
         // controls match the installed icon set; the bundled file remains the
         // fallback for themes that do not carry the name.
         let path = crate::icons::symbolic(name)
             .and_then(crate::icons::resolve)
             .unwrap_or_else(|| crate::icons::asset_svg(name));
-        self.glyph(&path, size, p)
+        self.glyph_rotated(&path, size, angle, p)
     }
     /// Resolve a glyph by its desktop-theme symbolic name. Themes that lack the
     /// name fall back to the bundled asset's own alias, then to the bundled
@@ -1378,9 +1389,13 @@ impl ShellView {
                 .with_transformation(Transformation::rotate(radians(angle)))
                 .into_any_element()
         } else {
+            // A missing icon must still sit in the middle of its slot: a bare
+            // text child lands on the baseline and sinks below the artwork.
             div()
                 .size(px(size))
-                .text_center()
+                .flex()
+                .items_center()
+                .justify_center()
                 .child("◇")
                 .into_any_element()
         }
@@ -1518,7 +1533,14 @@ impl ShellView {
             .on_click(move |_, _, cx| host.update(cx, |h, cx| h.handle(action.clone(), cx)))
             .into_any_element()
     }
-    fn bar(&self, host: &ViewState, p: Palette, width: f32, cx: &App) -> AnyElement {
+    fn bar(
+        &mut self,
+        host: &ViewState,
+        p: Palette,
+        width: f32,
+        window: &mut Window,
+        cx: &App,
+    ) -> AnyElement {
         // Menu-bar content sits on the compositor's live backdrop. In particular,
         // do not cover it with the old opaque application-panel background.
         // The bar carries its own scale: every glyph and the text ride the
@@ -1637,12 +1659,77 @@ impl ShellView {
         // This is deliberately an activity area, never application-exported
         // File/Edit/View menus or a Mission Control/workspace switcher.
         if width > 680. {
-            for item in host
+            let tray_items: Vec<&services::TrayItem> = host
                 .tray
                 .iter()
                 .filter(|item| item.status != "Passive")
-                .take(6)
-            {
+                .collect();
+            let folded = tray_items.len() > crate::app::TRAY_BAR_SLOTS;
+            let expanded = folded && host.tray_expanded;
+            let now = self.popup_epoch.elapsed();
+            let reduced = host.prefs.reduce_motion;
+            let target = if folded && !expanded { 0. } else { 1. };
+            let fold = self.tray_fold.get_or_insert_with(|| TrayFold {
+                motion: crate::dock_motion::Motion::new(target),
+                target,
+            });
+            if fold.target != target {
+                fold.target = target;
+                if reduced {
+                    fold.motion.snap(target);
+                } else {
+                    fold.motion.retarget(target, now);
+                }
+            }
+            if reduced {
+                fold.motion.snap(target);
+            }
+            let sample = fold.motion.sample(now);
+            if sample.active {
+                window.request_animation_frame();
+            }
+            let open = sample.value.clamp(0., 1.);
+            if folded {
+                let h = self.host.clone();
+                // The arrow leads the group and turns as the row unfolds: it
+                // points out at the hidden icons and in once they are shown.
+                let next = !expanded;
+                row = row.child(
+                    div()
+                        .id("tray-overflow")
+                        .debug_selector(|| "tray-overflow".to_string())
+                        .w(px(tile))
+                        .mr(px(1.))
+                        .h_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(p.line))
+                        .child(self.symbol_rotated(
+                            "chevron-right",
+                            (glyph * 1.25).round(),
+                            std::f32::consts::PI * open,
+                            p,
+                        ))
+                        .on_click(move |_, _, cx| {
+                            let h = h.clone();
+                            h.update(cx, |h, cx| h.handle(Action::TrayExpand(next), cx))
+                        }),
+                );
+            }
+            let collapsed_slots = crate::app::TRAY_BAR_SLOTS - 1;
+            let extra = tray_items.len().saturating_sub(collapsed_slots) as f32;
+            for (index, item) in tray_items.iter().enumerate() {
+                let reveal = if index < collapsed_slots {
+                    1.
+                } else {
+                    (open * extra - (index - collapsed_slots) as f32).clamp(0., 1.)
+                };
+                if reveal <= 0. {
+                    continue;
+                }
                 let left_id = item.id.clone();
                 let right_id = item.id.clone();
                 let menu = item.item_is_menu;
@@ -1670,9 +1757,11 @@ impl ShellView {
                             let selector = format!("tray-{left_id}");
                             move || selector.clone()
                         })
-                        .w(px(tile))
-                        .mr(px(1.))
+                        .w(px(tile * reveal))
+                        .mr(px(reveal))
                         .h_full()
+                        .overflow_hidden()
+                        .opacity(reveal)
                         .flex()
                         .items_center()
                         .justify_center()
@@ -2452,6 +2541,28 @@ impl ShellView {
         // grid position instead of jumping. Without a drag the motions collapse
         // back onto the resting cells, so the maps drain.
         let now = self.drawer.epoch.elapsed();
+        // The drawer opens the way a Dock folder unfolds: the same curve, and
+        // the same fold that closes the angular spread ahead of the radius, so
+        // the grid gathers into the tile instead of scaling as one block.
+        let open = if cfg!(test) || host.prefs.reduce_motion {
+            1.
+        } else {
+            let started = *self
+                .drawer
+                .appeared_at
+                .get_or_insert_with(std::time::Instant::now);
+            let (open, active) = crate::view::dock_folder::folder_popup_progress(started.elapsed());
+            if active {
+                window.request_animation_frame();
+            }
+            open
+        };
+        let (spread, reach) = crate::view::dock_folder::fan_fold(open);
+        let anchor = match host.prefs.dock_position {
+            crate::preferences::DockPosition::Bottom => (container_w / 2., container_h),
+            crate::preferences::DockPosition::Left => (0., container_h / 2.),
+            crate::preferences::DockPosition::Right => (container_w, container_h / 2.),
+        };
         let mut drawer_active = false;
         if self.drawer.drag.is_some() {
             let dragged = self.drawer.drag.as_ref().map(|drag| drag.id.clone());
@@ -2551,6 +2662,15 @@ impl ShellView {
             let pressed_id = id.to_owned();
             let released_id = id.to_owned();
             let pinned = app.as_ref().is_some_and(|app| app.pinned);
+            let size = icon * (0.7 + 0.3 * open);
+            let (folded_x, folded_y) = crate::view::dock_folder::folded_point(
+                anchor,
+                (ox + icon / 2., oy + icon / 2.),
+                spread,
+                reach,
+            );
+            let left = folded_x - size / 2.;
+            let top = folded_y - size / 2.;
             surface = surface.child(
                 div()
                     .id(SharedString::from(format!("overflow-{id}")))
@@ -2559,11 +2679,12 @@ impl ShellView {
                         move || format!("overflow-{context}")
                     })
                     .absolute()
-                    .left(px(ox))
-                    .top(px(oy))
-                    .w(px(icon))
-                    .h(px(icon))
-                    .rounded(px(icon * 0.24))
+                    .left(px(left))
+                    .top(px(top))
+                    .w(px(size))
+                    .h(px(size))
+                    .opacity(open.clamp(0., 1.))
+                    .rounded(px(size * 0.24))
                     .cursor_pointer()
                     .active(|style| style.opacity(0.65))
                     .on_mouse_down(
@@ -2619,7 +2740,7 @@ impl ShellView {
                             })
                         }
                     })
-                    .child(self.icon(icon_path, icon, p)),
+                    .child(self.icon(icon_path, size, p)),
             );
         }
         // The dragged application follows the pointer.
@@ -2676,7 +2797,10 @@ impl ShellView {
         let metrics = crate::app::panels::dock_menu_metrics(host, id, available_width);
         // The preview is nothing but the thumbnail row: every action lives in
         // the click menu, and a preview is only opened for apps with windows.
-        let mut cards = div().flex().gap(px(metrics.card_gap)).w(px(metrics.row_width));
+        let mut cards = div()
+            .flex()
+            .gap(px(metrics.card_gap))
+            .w(px(metrics.row_width));
         cards = if host.prefs.dock_hover_thumbnails {
             cards.flex_row()
         } else {
@@ -2860,12 +2984,7 @@ impl ShellView {
                 "open-settings",
                 "打开 Dock 栏设置",
                 Action::DockSettings,
-                Some(self.menu_glyph(
-                    "preferences-system-symbolic",
-                    "settings",
-                    16.,
-                    p,
-                )),
+                Some(self.menu_glyph("preferences-system-symbolic", "settings", 16., p)),
                 p,
             ));
         } else if let Some(app) = host.catalog.get(id) {
@@ -3050,13 +3169,11 @@ impl ShellView {
             .items_center()
             .gap(px(6.))
             .h(px(crate::app::panels::DOCK_CARD_HEADER))
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .child(self.icon(app.icon.clone(), 16., p)),
-            )
+            .child(div().flex_shrink_0().flex().items_center().child(self.icon(
+                app.icon.clone(),
+                16.,
+                p,
+            )))
             .child(
                 div()
                     .flex_1()
@@ -3294,10 +3411,7 @@ impl ShellView {
         // a bigger radius; the rest keep their proven values.
         let popup_radius = if matches!(
             panel,
-            Panel::Spotlight
-                | Panel::OpenWith { .. }
-                | Panel::About
-                | Panel::Info { .. }
+            Panel::Spotlight | Panel::OpenWith { .. } | Panel::About | Panel::Info { .. }
         ) {
             crate::app::panels::SPOTLIGHT_RADIUS
         } else if panel == Panel::Controls || panel == Panel::Battery {
@@ -3500,16 +3614,14 @@ impl ShellView {
                         .bg(p.line),
                 );
             if let Some(pills) = self.spotlight_pills(host, p, cx) {
-                body = body
-                    .child(div().px(px(24.)).child(pills))
-                    .child(
-                        div()
-                            .h(px(1.))
-                            .my(px(3.))
-                            .mx(px(24.))
-                            .debug_selector(|| "spotlight-rule-pills".to_owned())
-                            .bg(p.line),
-                    );
+                body = body.child(div().px(px(24.)).child(pills)).child(
+                    div()
+                        .h(px(1.))
+                        .my(px(3.))
+                        .mx(px(24.))
+                        .debug_selector(|| "spotlight-rule-pills".to_owned())
+                        .bg(p.line),
+                );
             }
             if let Some(error) = &self.palette_error {
                 body = body.child(
@@ -3543,9 +3655,7 @@ impl ShellView {
                 // would make the inner list refuse to move); other bar
                 // dashboards keep the inner scroll so a long list clips
                 // instead of growing the window.
-                if panel == Panel::Battery
-                    || matches!(panel, Panel::OpenWith { .. })
-                {
+                if panel == Panel::Battery || matches!(panel, Panel::OpenWith { .. }) {
                     body = body.child(content);
                 } else {
                     let mut scroll = div()
@@ -3572,7 +3682,8 @@ impl ShellView {
             // while the content fades in with it. Every other arrow popup
             // keeps its static entrance.
             let folder_panel =
-                matches!(panel, Panel::DockFolder { .. }) && arrow.is_some();
+                matches!(panel, Panel::DockFolder { .. } | Panel::DockOverflow { .. })
+                    && arrow.is_some();
             let (folder_reveal, folder_animating) =
                 if folder_panel && !host.prefs.reduce_motion && !cfg!(test) {
                     if host.panel_exit {
@@ -3598,13 +3709,16 @@ impl ShellView {
                     Panel::DockFolder { root } => {
                         crate::app::panels::folder_tile_center(host, root, width, height)
                     }
+                    Panel::DockOverflow { .. } => Some(crate::app::panels::overflow_tile_center(
+                        host, width, height,
+                    )),
                     _ => None,
                 };
                 tile.map(|(tile_x, tile_y)| {
                     // End the zoom on the folder artwork itself rather than the full Dock
-                // tile box, so the box has visibly landed on the icon before the
-                // surface is released.
-                let start = host.prefs.dock_size as f32 * 0.85;
+                    // tile box, so the box has visibly landed on the icon before the
+                    // surface is released.
+                    let start = host.prefs.dock_size as f32 * 0.85;
                     let end_x = f32::from(popup.origin.x) + pw / 2.;
                     let end_y = f32::from(popup.origin.y) + ph / 2.;
                     let center_x = tile_x + (end_x - tile_x) * folder_reveal;
@@ -3847,9 +3961,8 @@ impl ShellView {
             // content inside it; every other popup draws at its resting rect.
             // The launcher sheet also keeps its resting rectangle and springs
             // the whole card up from below, so its content moves with it.
-            let resting = zoom_rect.unwrap_or_else(|| {
-                Bounds::new(popup.origin, size(px(pw), px(drawn_h)))
-            });
+            let resting =
+                zoom_rect.unwrap_or_else(|| Bounds::new(popup.origin, size(px(pw), px(drawn_h))));
             // The launcher pops up as one unit: the card keeps its resting
             // size and the whole rectangle rides a spring from below. Nothing
             // is scaled, so the content is never revealed through a clip.
@@ -3974,9 +4087,8 @@ impl ShellView {
                     });
                 }
                 None => {
-                    surfaced = surfaced.on_mouse_down(MouseButton::Right, |_, _, cx| {
-                        cx.stop_propagation()
-                    });
+                    surfaced = surfaced
+                        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
                 }
             }
             if panel == Panel::Spotlight {
@@ -4061,7 +4173,7 @@ impl Render for ShellView {
                     window.set_background_appearance(appearance);
                     self.bar_appearance = Some(appearance);
                 }
-                self.bar(host, p, width, cx)
+                self.bar(host, p, width, window, cx)
             }
             Surface::Dock => self.macos_dock(host, p, window, cx),
             Surface::Panel => self.panel(host, p, window, cx),
@@ -4153,8 +4265,7 @@ impl Render for ShellView {
             )];
             let regions = if p.frosted() {
                 let (card_width, card_height) = polkit::auth_card_size(host, width);
-                let mut regions =
-                    rounded_region(card_width, card_height, polkit::AUTH_RADIUS);
+                let mut regions = rounded_region(card_width, card_height, polkit::AUTH_RADIUS);
                 translate_regions(
                     &mut regions,
                     (width - card_width) / 2.,
@@ -4800,19 +4911,14 @@ fn control_center_shape(width: f32, height: f32, p: Palette) -> AnyElement {
 /// stays unfrosted so the two shapes read as separate glass.
 fn control_center_frost_regions(popup: Bounds<Pixels>) -> Vec<Bounds<Pixels>> {
     use crate::app::panels::{
-        CONTROLS_RADIUS, CONTROLS_SETTINGS_GAP, CONTROLS_SETTINGS_HEIGHT,
-        CONTROLS_SETTINGS_WIDTH,
+        CONTROLS_RADIUS, CONTROLS_SETTINGS_GAP, CONTROLS_SETTINGS_HEIGHT, CONTROLS_SETTINGS_WIDTH,
     };
     let x = f32::from(popup.origin.x);
     let y = f32::from(popup.origin.y);
     let width = f32::from(popup.size.width);
     let height = f32::from(popup.size.height);
     let sheet_top = CONTROLS_SETTINGS_HEIGHT + CONTROLS_SETTINGS_GAP;
-    let mut regions = rounded_region(
-        width,
-        (height - sheet_top).max(0.),
-        CONTROLS_RADIUS,
-    );
+    let mut regions = rounded_region(width, (height - sheet_top).max(0.), CONTROLS_RADIUS);
     translate_regions(&mut regions, x, y + sheet_top);
     let mut tab = rounded_region(
         CONTROLS_SETTINGS_WIDTH,
@@ -4848,34 +4954,25 @@ fn append_control_center_path(
         let c2 = (b.0 + (c.0 - b.0) * k, b.1 + (c.1 - b.1) * k);
         path.cubic_bezier_to(at(b.0, b.1), at(c1.0, c1.1), at(c2.0, c2.1));
     };
-    let rounded = |path: &mut PathBuilder,
-                       left: f32,
-                       top: f32,
-                       right: f32,
-                       bottom: f32,
-                       radius: f32| {
-        let r = radius.min((right - left) / 2.).min((bottom - top) / 2.);
-        path.move_to(at(left + r, top));
-        path.line_to(at(right - r, top));
-        corner(path, (right - r, top), (right, top), (right, top + r));
-        path.line_to(at(right, bottom - r));
-        corner(
-            path,
-            (right, bottom - r),
-            (right, bottom),
-            (right - r, bottom),
-        );
-        path.line_to(at(left + r, bottom));
-        corner(
-            path,
-            (left + r, bottom),
-            (left, bottom),
-            (left, bottom - r),
-        );
-        path.line_to(at(left, top + r));
-        corner(path, (left, top + r), (left, top), (left + r, top));
-        path.close();
-    };
+    let rounded =
+        |path: &mut PathBuilder, left: f32, top: f32, right: f32, bottom: f32, radius: f32| {
+            let r = radius.min((right - left) / 2.).min((bottom - top) / 2.);
+            path.move_to(at(left + r, top));
+            path.line_to(at(right - r, top));
+            corner(path, (right - r, top), (right, top), (right, top + r));
+            path.line_to(at(right, bottom - r));
+            corner(
+                path,
+                (right, bottom - r),
+                (right, bottom),
+                (right - r, bottom),
+            );
+            path.line_to(at(left + r, bottom));
+            corner(path, (left + r, bottom), (left, bottom), (left, bottom - r));
+            path.line_to(at(left, top + r));
+            corner(path, (left, top + r), (left, top), (left + r, top));
+            path.close();
+        };
     // Two independent silhouettes: the floating settings pill and the sheet.
     // Nothing joins them, so the seam of air runs all the way round.
     rounded(
@@ -4886,14 +4983,7 @@ fn append_control_center_path(
         capsule_bottom,
         capsule_h / 2.,
     );
-    rounded(
-        path,
-        x,
-        sheet_top,
-        x + width,
-        sheet_bottom,
-        CONTROLS_RADIUS,
-    );
+    rounded(path, x, sheet_top, x + width, sheet_bottom, CONTROLS_RADIUS);
 }
 
 /// Corner radius and inset of a Dock popup outline, shared by the painted path

@@ -73,14 +73,7 @@ impl Fixture {
     }
 
     fn with_action_app(cx: &mut TestAppContext, actions: &str) -> Self {
-        Self::with_mixed_apps_mime_extra(
-            cx,
-            false,
-            &[APP_ID],
-            &[],
-            "text/plain;",
-            actions,
-        )
+        Self::with_mixed_apps_mime_extra(cx, false, &[APP_ID], &[], "text/plain;", actions)
     }
 
     fn with_mixed_apps_mime_extra(
@@ -1668,9 +1661,7 @@ fn a_running_application_is_not_reordered(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn running_and_recent_applications_keep_slots_when_the_pinned_group_overflows(
-    cx: &mut TestAppContext,
-) {
+fn the_drawer_opens_only_after_the_recent_group_is_squeezed(cx: &mut TestAppContext) {
     let recent = [
         "org.clarion.RecentA.desktop",
         "org.clarion.RecentB.desktop",
@@ -1752,15 +1743,15 @@ fn running_and_recent_applications_keep_slots_when_the_pinned_group_overflows(
     );
     for id in recent {
         let selector: &'static str = Box::leak(format!("dock-{id}").into_boxed_str());
-        fixture
-            .visual
-            .debug_bounds(selector)
-            .unwrap_or_else(|| panic!("recent application {id} was crowded out by pinned apps"));
+        assert!(
+            fixture.visual.debug_bounds(selector).is_none(),
+            "recent application {id} is squeezed before the drawer opens"
+        );
     }
     fixture
         .visual
         .debug_bounds("dock-org.clarion.Running.desktop")
-        .expect("a running application keeps its slot before the recent group");
+        .expect("an opened application keeps its slot at the end of the row");
 }
 
 #[gpui::test]
@@ -1873,7 +1864,7 @@ fn a_crowded_dock_shows_the_overflow_tile_and_the_hidden_apps_panel(cx: &mut Tes
         (metrics.hidden_apps, metrics.visible_apps)
     });
     assert!(hidden > 0);
-    fixture
+    let first_visible = fixture
         .visual
         .debug_bounds("dock-org.clarion.OverflowA.desktop")
         .expect("the first application stays visible");
@@ -1908,10 +1899,10 @@ fn a_crowded_dock_shows_the_overflow_tile_and_the_hidden_apps_panel(cx: &mut Tes
         .expect("the hidden application is offered in the panel");
     assert!(entry.size.width > px(0.));
     assert!(
-        (f32::from(entry.size.width) - f32::from(hovered_tile.size.width)).abs() <= 1.,
-        "the drawer must open at the current Dock icon size: {:?} vs {:?}",
+        (f32::from(entry.size.width) - f32::from(first_visible.size.width)).abs() <= 1.,
+        "the drawer must match the Dock's resting icon size: {:?} vs {:?}",
         entry.size,
-        hovered_tile.size
+        first_visible.size
     );
     // The container is a three-column grid: the first three drawer cells differ
     // only in x, and the fourth starts a new row below the first. Only the hidden
@@ -1938,11 +1929,10 @@ fn a_crowded_dock_shows_the_overflow_tile_and_the_hidden_apps_panel(cx: &mut Tes
     assert!(a.left() < b.left() && b.left() < c.left());
     assert!(d.top() > a.top(), "the fourth cell starts a new row");
     assert_eq!(d.left(), a.left(), "every row restarts at the first column");
-    // The drawer tiles use the size the clicked overflow tile is currently
-    // drawing, including its hover magnification, so the drawer icons match
-    // the rest of the enlarged Dock row.
-    assert_eq!(a.size.width, hovered_tile.size.width);
-    assert_eq!(a.size.height, hovered_tile.size.height);
+    // The pointer leaves the Dock row to reach the drawer, so the row is no
+    // longer magnified and the tiles settle at its resting size.
+    assert_eq!(a.size.width, first_visible.size.width);
+    assert_eq!(a.size.height, first_visible.size.height);
 }
 
 #[gpui::test]
@@ -2500,8 +2490,7 @@ fn hovering_a_window_icon_opens_the_thumbnail_menu(cx: &mut TestAppContext) {
     fixture.visual.run_until_parked();
     fixture.view.read_with(&fixture.visual, |view, _| {
         assert!(
-            view.dock_motion.tooltip_armed.is_none()
-                && view.dock_motion.tooltip_name.is_none(),
+            view.dock_motion.tooltip_armed.is_none() && view.dock_motion.tooltip_name.is_none(),
             "an app with windows must not arm the name tooltip"
         );
     });
@@ -2557,8 +2546,12 @@ fn hovering_without_thumbnails_shows_compact_window_cards_without_menu_actions(
         panel.debug_bounds("dock-card-image-1").is_none(),
         "thumbnails are disabled"
     );
-    let first = panel.debug_bounds("dock-card-1").expect("first window card");
-    let second = panel.debug_bounds("dock-card-2").expect("second window card");
+    let first = panel
+        .debug_bounds("dock-card-1")
+        .expect("first window card");
+    let second = panel
+        .debug_bounds("dock-card-2")
+        .expect("second window card");
     assert!(
         (f32::from(first.origin.x) - f32::from(second.origin.x)).abs() < 0.5,
         "the compact cards share one column"
@@ -2650,7 +2643,9 @@ fn a_hover_preview_only_magnifies_its_own_dock_output(cx: &mut TestAppContext) {
     use super::macos_dock::hover_preview_on_output;
 
     let fixture = Fixture::new(cx, false);
-    let mut state = fixture.host.read_with(&fixture.visual, |host, _| host.snapshot());
+    let mut state = fixture
+        .host
+        .read_with(&fixture.visual, |host, _| host.snapshot());
     state.dock_hover_popup = true;
     state.panel_output = Some("left".into());
     assert!(hover_preview_on_output(&state, "left"));

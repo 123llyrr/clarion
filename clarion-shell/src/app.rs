@@ -85,6 +85,8 @@ pub struct OpenWithApp {
 #[derive(Clone)]
 pub enum Action {
     Panel(Panel),
+    /// Show or fold the tray icons the bar cannot fit.
+    TrayExpand(bool),
     /// Open the desktop's file menu for one path (a Dock folder entry) on the
     /// monitor that dispatched the click.
     DesktopEntryMenu {
@@ -113,7 +115,10 @@ pub enum Action {
     Close,
     Launch(String),
     /// Run one reusable `[Desktop Action ...]` entry from a desktop file.
-    RunDesktopEntry { app: String, action: String },
+    RunDesktopEntry {
+        app: String,
+        action: String,
+    },
     Focus(u64),
     Minimize(u64),
     CloseWindow(u64),
@@ -265,6 +270,10 @@ impl Action {
         Action::OnOutput(output.into(), Box::new(action))
     }
 }
+/// The status items the bar shows before it folds the rest behind the
+/// overflow arrow.
+pub(crate) const TRAY_BAR_SLOTS: usize = 6;
+
 #[derive(Clone)]
 pub struct DockApp {
     pub id: String,
@@ -329,6 +338,8 @@ pub struct ViewState {
     /// thumbnails or tray icon bytes.
     pub notifications: Arc<Vec<services::Notification>>,
     pub tray: Arc<Vec<services::TrayItem>>,
+    /// Whether the bar shows every tray icon instead of folding the tail.
+    pub tray_expanded: bool,
     pub history: Arc<Vec<services::HistoryEntry>>,
     pub clipboard_available: bool,
     pub clipboard_paused: bool,
@@ -445,6 +456,8 @@ pub struct Host {
     pub history: Arc<Vec<services::HistoryEntry>>,
     pub clipboard_available: bool,
     pub clipboard_paused: bool,
+    /// Whether the bar shows every tray icon instead of folding the tail.
+    pub tray_expanded: bool,
     pub tray_menu: Vec<services::MenuItem>,
     /// The tray submenu ids the user expanded in the current popup. Submenus
     /// open collapsed; the state dies with the popup.
@@ -597,6 +610,7 @@ pub fn run(options: Options) -> anyhow::Result<()> {
                 wallpaper_batches: Default::default(),
                 notifications: Arc::new(vec![]),
                 tray: Arc::new(vec![]),
+                tray_expanded: false,
                 history: Arc::new(vec![]),
                 clipboard_available: false,
                 clipboard_paused: false,
@@ -802,6 +816,7 @@ impl Host {
             bar_band: self.bar_band,
             notifications: self.notifications.clone(),
             tray: self.tray.clone(),
+            tray_expanded: self.tray_expanded,
             history: self.history.clone(),
             clipboard_available: self.clipboard_available,
             clipboard_paused: self.clipboard_paused,
@@ -842,9 +857,7 @@ impl Host {
             return;
         }
         let (ids, live) = match &self.panel {
-            Some(Panel::Dock(id))
-                if self.dock_hover_popup && self.prefs.dock_hover_thumbnails =>
-            {
+            Some(Panel::Dock(id)) if self.dock_hover_popup && self.prefs.dock_hover_thumbnails => {
                 (self.dock_thumbnail_ids(id), true)
             }
             _ => (self.live_dock_window_ids(), false),
@@ -1031,10 +1044,7 @@ impl Host {
                     self.open(Panel::OpenWith { path, apps }, cx);
                 }
             }
-            DesktopAction::LaunchWith {
-                desktop_file,
-                path,
-            } => {
+            DesktopAction::LaunchWith { desktop_file, path } => {
                 let _ = self.backend.send(backend::Command::LaunchDesktopWithPaths(
                     desktop_file,
                     vec![path],
@@ -1304,9 +1314,8 @@ impl Host {
                 for output in self.outputs.values() {
                     if let Some(desktop) = output.desktop {
                         let catalog = catalog.clone();
-                        let _ = desktop.update(cx, |desktop, _, cx| {
-                            desktop.set_catalog(catalog, cx)
-                        });
+                        let _ =
+                            desktop.update(cx, |desktop, _, cx| desktop.set_catalog(catalog, cx));
                     }
                 }
                 self.targets();
@@ -1426,11 +1435,7 @@ impl Host {
                     self.show_auth(cx);
                 }
             }
-            services::Event::AuthPrompt {
-                cookie,
-                text,
-                echo,
-            } => {
+            services::Event::AuthPrompt { cookie, text, echo } => {
                 if let Some(auth) = self.auth.as_mut().filter(|a| a.request.cookie == cookie) {
                     auth.prompt = text;
                     auth.echo = echo;
@@ -1825,24 +1830,26 @@ impl Host {
                 // The compositor owns the workspace mode. Send the explicit
                 // target rather than its own toggle so the button stays in
                 // step with the state it paints.
-                let _ = self.backend.send(backend::Command::Action(
-                    CoreAction::SwitchTilingMode { mode: Some(next) },
-                ));
+                let _ = self
+                    .backend
+                    .send(backend::Command::Action(CoreAction::SwitchTilingMode {
+                        mode: Some(next),
+                    }));
                 self.changed(cx);
             }
             Action::PickWallpaper => self.desktop_action(DesktopAction::Wallpaper(None), cx),
             Action::Close => self.close(cx),
+            Action::TrayExpand(open) => {
+                self.tray_expanded = open;
+                self.changed(cx);
+            }
             Action::DesktopEntryMenu { path, x, y } => {
                 let output = self
                     .dispatch_output
                     .clone()
                     .filter(|output| self.outputs.contains_key(output))
                     .unwrap_or_else(|| self.active_output());
-                if let Some(desktop) = self
-                    .outputs
-                    .get(&output)
-                    .and_then(|view| view.desktop)
-                {
+                if let Some(desktop) = self.outputs.get(&output).and_then(|view| view.desktop) {
                     let _ = desktop.update(cx, |desktop, window, cx| {
                         desktop.open_entry_menu(path, point(px(x), px(y)), window, cx)
                     });
@@ -1903,8 +1910,7 @@ impl Host {
             Action::Panel(panel) => {
                 // A non-anchored opener drops its popup at the resting edge.
                 self.anchored = None;
-                let was_hover_preview =
-                    self.dock_hover_popup && matches!(&panel, Panel::Dock(_));
+                let was_hover_preview = self.dock_hover_popup && matches!(&panel, Panel::Dock(_));
                 self.dock_hover_popup = false;
                 if self.panel.as_ref() == Some(&panel) {
                     if was_hover_preview {
@@ -1962,8 +1968,7 @@ impl Host {
                     return;
                 };
                 let cookie = auth.request.cookie.clone();
-                self.service
-                    .send(services::Command::AuthCancel { cookie });
+                self.service.send(services::Command::AuthCancel { cookie });
                 self.dismiss_auth(cx);
             }
             Action::AnchoredPanel(panel, x) => {
@@ -2351,7 +2356,8 @@ impl Host {
             Action::PowerProfile(profile) => {
                 // The accent fill waits for the read-back; until then only the
                 // progress ring on the chosen button marks the request.
-                if self.power_profile_pending.is_none() && self.system.power_profile != Some(profile)
+                if self.power_profile_pending.is_none()
+                    && self.system.power_profile != Some(profile)
                 {
                     self.power_profile_pending = Some(profile);
                     if self
@@ -2477,6 +2483,7 @@ impl Host {
         // released; a grid/list folder does the same with its zoom back onto
         // the Dock tile. Everything else dismisses right away.
         let folder_zoom_out = match self.panel.as_ref() {
+            Some(Panel::DockOverflow { .. }) if !cfg!(test) => true,
             Some(Panel::DockFolder { root }) if !cfg!(test) => {
                 panels::resolved_folder_layout(&self.snapshot(), root) != FolderLayout::Fan
             }
@@ -2485,10 +2492,7 @@ impl Host {
         let hover_preview_exit = !cfg!(test)
             && self.dock_hover_popup
             && matches!(self.panel.as_ref(), Some(Panel::Dock(_)));
-        let animate = (self
-            .panel
-            .as_ref()
-            .is_some_and(panels::popup_exit_panel)
+        let animate = (self.panel.as_ref().is_some_and(panels::popup_exit_panel)
             || folder_zoom_out
             || hover_preview_exit)
             && !self.prefs.reduce_motion;
@@ -2664,9 +2668,10 @@ impl Host {
         cx: &mut Context<Self>,
     ) {
         self.auto_hidden = false;
-        let _ = self
-            .backend
-            .send(backend::Command::LaunchDesktopWithPaths(desktop_file, paths));
+        let _ = self.backend.send(backend::Command::LaunchDesktopWithPaths(
+            desktop_file,
+            paths,
+        ));
         self.prefs.recent_app_ids.retain(|other| other != &app_id);
         self.prefs.recent_app_ids.insert(0, app_id);
         self.prefs.recent_app_ids.truncate(24);
@@ -2984,11 +2989,7 @@ impl Host {
     /// Open the palette's `Ctrl+B` card as a frosted surface over the sheet.
     /// The card's list is derived from the sheet's snapshot, so it answers the
     /// live selection without a second command table.
-    fn open_spotlight_menu(
-        &mut self,
-        menu: SpotlightMenuSnapshot,
-        cx: &mut Context<Self>,
-    ) {
+    fn open_spotlight_menu(&mut self, menu: SpotlightMenuSnapshot, cx: &mut Context<Self>) {
         self.dismiss_spotlight_menu(cx);
         if self.panel != Some(Panel::Spotlight) {
             return;
@@ -3323,6 +3324,36 @@ impl Host {
             self.handle(Action::Launch(app.id.clone()), cx);
         }
     }
+    /// Bring a running application back to the screen and focus it. A
+    /// notification and a tray item name their application instead of a desktop
+    /// id, so the match runs from the id to the visible name.
+    pub fn focus_app_named(&mut self, name: &str, cx: &mut Context<Self>) {
+        let needle = name.trim().to_lowercase();
+        if needle.is_empty() {
+            return;
+        }
+        let apps = self.dock_apps();
+        let Some(app) = apps.iter().find(|app| {
+            !app.windows.is_empty()
+                && !app.name.is_empty()
+                && (app.id.to_lowercase() == needle
+                    || app.name.to_lowercase() == needle
+                    || app.name.to_lowercase().contains(&needle)
+                    || needle.contains(&app.name.to_lowercase()))
+        }) else {
+            return;
+        };
+        let Some(window) = app.windows.iter().max_by_key(|window| {
+            (
+                !window.is_minimized,
+                window.focus_timestamp.map(|time| (time.secs, time.nanos)),
+                std::cmp::Reverse(window.id),
+            )
+        }) else {
+            return;
+        };
+        self.handle(Action::Focus(window.id), cx);
+    }
     /// Fold a drawer reorder back into the full pinned arrangement. The overflow
     /// drawer shows only a subset of the pinned group, so a new drawer order is
     /// written into the positions those applications already occupy while every
@@ -3594,8 +3625,8 @@ impl Host {
             width,
             height,
         );
-        let (pinned, running, recent) = dock_app_counts(&apps);
-        metrics.restrict_overflow(pinned, running, recent);
+        let (pinned_running, pinned_idle, running, recent) = dock_app_counts(&apps);
+        metrics.restrict_overflow(pinned_running, pinned_idle, running, recent);
         metrics
     }
     fn create_dock(
@@ -4025,8 +4056,15 @@ pub(crate) mod testing;
 
 /// Split the Dock composition into its three groups. Recent applications are
 /// the unpinned, non-running entries appended from launch history.
-pub(crate) fn dock_app_counts(apps: &[DockApp]) -> (usize, usize, usize) {
-    let pinned = apps.iter().filter(|app| app.pinned).count();
+pub(crate) fn dock_app_counts(apps: &[DockApp]) -> (usize, usize, usize, usize) {
+    let pinned_running = apps
+        .iter()
+        .filter(|app| app.pinned && !app.windows.is_empty())
+        .count();
+    let pinned_idle = apps
+        .iter()
+        .filter(|app| app.pinned && app.windows.is_empty())
+        .count();
     let running = apps
         .iter()
         .filter(|app| !app.pinned && !app.windows.is_empty())
@@ -4035,20 +4073,78 @@ pub(crate) fn dock_app_counts(apps: &[DockApp]) -> (usize, usize, usize) {
         .iter()
         .filter(|app| !app.pinned && app.windows.is_empty())
         .count();
-    (pinned, running, recent)
+    (pinned_running, pinned_idle, running, recent)
 }
 
-/// The tiles the Dock actually paints, in row order. Pinned applications use
-/// the visible prefix, then running applications, then recent applications.
-/// The folded pinned tail is excluded so a recent or running tile is never
-/// displaced by an application waiting in the overflow drawer.
+/// The pinned group in the order the row paints it: applications with open
+/// windows first, so folding the pinned tail never hides an application the
+/// person is using.
+/// The pinned group in row order: every application with open windows keeps
+/// its place, and the closed ones fill the remaining slots in list order. The
+/// row never reshuffles, so a pinned tile stays where the person put it.
+fn pinned_row<'a>(apps: &'a [DockApp], visible: usize) -> Vec<&'a DockApp> {
+    let open = apps
+        .iter()
+        .filter(|app| app.pinned && !app.windows.is_empty())
+        .count();
+    let budget = visible.saturating_sub(open);
+    let mut closed = 0usize;
+    let mut row = Vec::new();
+    for app in apps.iter().filter(|app| app.pinned) {
+        if !app.windows.is_empty() {
+            row.push(app);
+        } else if closed < budget {
+            closed += 1;
+            row.push(app);
+        }
+    }
+    row
+}
+
+/// The applications the overflow drawer holds: the closed pinned applications
+/// the row could not seat, then (only when even the open ones do not fit) the
+/// running tail. A recent tile the row cannot hold is not folded here; it is
+/// simply not painted.
+pub(crate) fn dock_hidden_apps(
+    apps: &[DockApp],
+    metrics: &crate::dock_motion::DockMetrics,
+) -> Vec<String> {
+    let open_pinned = apps
+        .iter()
+        .filter(|app| app.pinned && !app.windows.is_empty())
+        .count();
+    let budget = metrics.visible_pinned.saturating_sub(open_pinned);
+    let mut closed = 0usize;
+    let mut hidden = Vec::new();
+    for app in apps
+        .iter()
+        .filter(|app| app.pinned && app.windows.is_empty())
+    {
+        if closed < budget {
+            closed += 1;
+        } else {
+            hidden.push(app.id.clone());
+        }
+    }
+    hidden.extend(
+        apps.iter()
+            .filter(|app| !app.pinned && !app.windows.is_empty())
+            .skip(metrics.visible_running)
+            .map(|app| app.id.clone()),
+    );
+    hidden
+}
+
+/// The tiles the Dock actually paints, in row order: the pinned group in its
+/// own order, then the applications that were opened without a pin, then the
+/// recent applications. The folded closed pins are excluded, so a running tile
+/// is never displaced by an application waiting in the overflow drawer.
 pub(crate) fn dock_display_apps<'a>(
     apps: &'a [DockApp],
     metrics: &crate::dock_motion::DockMetrics,
 ) -> Vec<&'a DockApp> {
-    apps.iter()
-        .filter(|app| app.pinned)
-        .take(metrics.visible_pinned)
+    pinned_row(apps, metrics.visible_pinned)
+        .into_iter()
         .chain(
             apps.iter()
                 .filter(|app| !app.pinned && !app.windows.is_empty())
@@ -4139,12 +4235,12 @@ fn window_matches_app(window: &clarion_ipc::Window, app: &DesktopApp) -> bool {
     }
     // Electron, KDE and other toolkits report their own WM class instead of
     // the desktop file id; the desktop entry names it in `StartupWMClass`.
-    app.startup_wm_class
-        .as_deref()
-        .is_some_and(|wm_class| !wm_class.is_empty() && {
+    app.startup_wm_class.as_deref().is_some_and(|wm_class| {
+        !wm_class.is_empty() && {
             let app_ids = app_identifiers(wm_class);
             matches_window_identifiers(window, &app_ids)
-        })
+        }
+    })
 }
 
 fn window_matches_app_id(window: &clarion_ipc::Window, id: &str) -> bool {
@@ -4363,7 +4459,9 @@ mod tray_lifecycle_tests {
     #[gpui::test]
     fn a_tray_popup_closes_immediately_when_its_owner_exits(cx: &mut TestAppContext) {
         let host = cx.update(|cx| testing::test_host(cx, AppCatalog::default(), HashMap::new()));
-        host.update(cx, |host, _| host.tray = Arc::new(vec![tray_item("fixture")]));
+        host.update(cx, |host, _| {
+            host.tray = Arc::new(vec![tray_item("fixture")])
+        });
         let popup = cx.update(|cx| testing::open_panel(&host, Panel::Tray("fixture".into()), cx));
         host.read_with(cx, |host, _| {
             assert_eq!(host.panel, Some(Panel::Tray("fixture".into())));

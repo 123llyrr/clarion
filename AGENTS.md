@@ -57,7 +57,9 @@ sha256sum ~/.local/lib/clarion-shell/current/bin/clarion-shell
   `clarion-*.patch`）、`Cargo.toml` 的 `[patch]` 与 `rev`、以及上面的 third_party 段由
   `python3 -m pytest -q scripts/test_vendor_records.py` 交叉核对（fork 的基线版本、上游 rev、
   patch 涉及的文件是否还在）。改其中任一处先跑它；它失败就说明记录已经落后于代码。
-- 全量测试基线：`clarion-shell` **484 passed / 2 ignored**（2026-11-29 实测，基座含 Stage Manager/桌面拖拽那批功能；旧的 475 是这批功能合入前的数字，223 更早）。
+- 全量测试基线：`clarion-shell` **494 passed / 2 ignored**（2026-12-03 实测；旧的 484 是托盘溢出与 Dock 抽屉策略合入前，475/223 更早）。已知顺序相关 flake：
+  `view::dock_folder_tests::dragging_a_file_over_an_open_folder_magnifies_the_app_under_it`
+  在整套并行跑时失败、单独运行通过，未改动的基线同样复现，不要当成新回归。
 - clippy 有既有基线警告（bin 5 条），不要新增；不要为了消警告去改无关代码。
 
 ## Shell 代码地图
@@ -67,13 +69,33 @@ sha256sum ~/.local/lib/clarion-shell/current/bin/clarion-shell
 - `clarion-shell/src/app/panels.rs`：每个面板的 `placement()`（尺寸、锚点、arrow、
   frost 轮廓）。弹窗宽度/高度、边缘收拢都在这里。
 - `clarion-shell/src/view.rs`：`ShellView` 渲染各 `Surface`（`Bar`、`Dock`、`Panel`、
-  `Toast`、`DockEdge`）；顶栏、托盘、时钟、状态按钮、面板玻璃区域。
+  `Toast`、`DockEdge`）；顶栏、托盘、时钟、状态按钮、面板玻璃区域。托盘最多折叠显示 `TRAY_BAR_SLOTS`（6）个非 Passive 项：超出时在托盘组左侧画一个
+  放大的单箭头（`tray-overflow`），折叠时朝右、展开后朝左（`TrayFold` 的 `Motion` 动画，箭头随进度旋转），点它把全部图标直接铺开在
+  栏内（`Host.tray_expanded`，不弹面板），再点收回；折叠时只画前 5 个。
 - `clarion-shell/src/view/macos_dock.rs`：Dock 几何、magnifier、拖拽重排、文件夹
   tile、Dock 弹窗（溢出、右键菜单、启动台入口）。
 - `clarion-shell/src/view/dock_folder.rs`：文件夹扇形（独立的全屏 panel 窗口，
-  `Panel::DockFolder`），卡片布局、层叠、收回动画、磨砂区域。
+  `Panel::DockFolder`），卡片布局、层叠、收回动画、磨砂区域。开合用 `fan_open_progress` /
+  `fan_close_progress` 的曲线，落位不是把最终坐标线性插值（那只会缩小一个刚性副本），而是
+  `fan_fold` 把进度拆成「角度收束」和「半径收束」两个参数（`open^0.72` 与 `open^1.55`，
+  角度先收、半径后收），再由 `folded_point` 在极坐标里折回 tile，卡片角度乘同一个 `spread`，
+  于是整片扇形会像收拢的手牌一样形变；Dock 溢出抽屉复用同一套 `fan_fold`/`folded_point`。
 - `clarion-shell/src/dock_motion.rs`：Dock 的所有动画原语（`Motion`、spring、
-  排序/让位），`DockViewMotion` 在其上缓存每帧状态。
+  排序/让位），`DockViewMotion` 在其上缓存每帧状态。溢出拆分在
+  `restrict_overflow`，优先级是：**已打开（pinned 或非 pinned）的应用先占槽、永不折叠** →
+  未打开的 pinned（保持原位置，不重排）→ 未打开的 recent（最后挤占，3 → 2 → 1 → 0）。
+  也就是说 **recent 挤光之后抽屉才会出现**，抽屉里只放被折叠的未打开 pinned
+  （`app::dock_hidden_apps`），被挤掉的 recent 直接不画、不进抽屉。
+  抽屉格子用 Dock **静止**图标尺寸（`metrics.icon_size`），不是悬停放大后的槽位尺寸。
+  抽屉开合用文件夹扇形那套动画：`fan_open_progress` 的弹簧曲线 + `fan_fold`/`folded_point`
+  的折叠（角度先收、半径后收），锚点在 Dock 一侧的边中点，所以是一整片向 tile 收拢而不是整体缩放；
+  `cfg!(test)` 或 `reduce_motion` 直接到位。最外层卡片（带指向溢出 tile 的箭头那个盒子）走和固定文件夹弹窗同一套
+  `zoom_rect` 缩放：在 `app/panels.rs::overflow_tile_center` 与静止矩形之间插值，内容按该矩形裁剪，
+  关闭时用 `folder_popup_close_progress` 折回 tile（`Panel::DockOverflow` 必须在
+  `panels::popup_exit_panel` 里、并按 `folder_zoom_out` 取 `FOLDER_POPUP_EXIT` 的退场等待，
+  否则 Host 会立刻释放窗口，关闭动画根本来不及画）；溢出 tile 右上角的数量角标
+  （`dock-overflow-badge`）由 `DockViewMotion::overflow_badge` 驱动，抽屉打开时淡出、
+  收回动画结束（`Host` 释放面板）后再淡入；命中点仍是格子中心，不受入场影响。
 - `clarion-shell/src/preferences.rs`：`SurfaceAppearance`（共享透明度/磨砂策略）。
 - `clarion-shell/src/view/system_menu.rs`：顶栏最左 Clarion 标记的下拉菜单（关于本机 / 系统设置 /
   最近使用 │ 睡眠 / 重启 / 关机 │ 锁定 / 退出登录）。行表固定，行高与
@@ -82,6 +104,13 @@ sha256sum ~/.local/lib/clarion-shell/current/bin/clarion-shell
 - `clarion-shell/src/view/about.rs` + `clarion-shell/src/system_info.rs`：关于本机卡片；设备名、
   CPU、内存、系统、内核、磁盘由 `system_info` 在 system worker 启动时读取一次，挂在
   `SystemSnapshot.facts` 上随心跳进入 `ViewState.system`。
+- `clarion-shell/src/view/macos_notifications.rs`：通知卡片与通知中心。**默认动作不画成按钮**，
+  点卡片本身即触发 `NotificationAction("default")`（服务端即使应用没声明 default 也转发），
+  折叠组在卡片右下角悬浮两个圆形按钮：清除（整组 `DismissNotification`）与展开/收起
+  （`chevron-down`/`chevron-up`，折叠时角标显示组内数量），所以卡片点击永远是「打开应用」，
+  不再兼任折叠开关。
+  同时 `Host::focus_app_named` 把已在运行的同名应用 `FocusWindow` 到前台——通知点击发生在
+  shell 表面，应用自己发起的激活拿不到合法 serial，所以恢复+聚焦必须由 shell 做。
 - `clarion-shell/src/desktop.rs`：桌面图标网格、右键菜单、重命名/新建/移入废纸篓、壁纸。
   右键菜单支持复制/剪切/粘贴（Shell 内部文件剪贴板，`super-c/x/v`）；动作行带前缀图标，
   图标列始终预留以保证文字对齐，快捷键提示右对齐；菜单内容四周使用相同内边距。同一套菜单

@@ -47,7 +47,6 @@ fn spotlight_menu(
     (window, VisualTestContext::from_window(window.into(), cx))
 }
 
-
 /// One clipboard history entry for the palette tests: no thumbnail and plain
 /// text metadata, so the row layout is what the assertions see.
 fn clipboard_entry(
@@ -409,9 +408,7 @@ fn header_mouse_close_destroys_the_current_popup_after_event_dispatch(cx: &mut T
 }
 
 #[gpui::test]
-fn the_system_menu_settings_row_delegates_to_the_settings_app(
-    cx: &mut TestAppContext,
-) {
+fn the_system_menu_settings_row_delegates_to_the_settings_app(cx: &mut TestAppContext) {
     let (_fixture, host, view, mut visual, window) = panel(cx, Panel::Preferences);
     assert!(
         !visual.simulate_close(),
@@ -470,10 +467,7 @@ fn the_system_menu_carries_every_row_and_fits_its_popup(cx: &mut TestAppContext)
         "system-menu-lock",
         "system-menu-logout",
     ] {
-        assert!(
-            visual.debug_bounds(id).is_some(),
-            "the {id} row is painted"
-        );
+        assert!(visual.debug_bounds(id).is_some(), "the {id} row is painted");
     }
     let about = visual
         .debug_bounds("system-menu-about")
@@ -501,9 +495,7 @@ fn the_system_menu_carries_every_row_and_fits_its_popup(cx: &mut TestAppContext)
 }
 
 #[gpui::test]
-fn the_system_menu_dispatches_session_actions_without_touching_the_system(
-    cx: &mut TestAppContext,
-) {
+fn the_system_menu_dispatches_session_actions_without_touching_the_system(cx: &mut TestAppContext) {
     let (_fixture, host, _view, mut visual, _window) = panel(cx, Panel::System);
     let commands = cx.update(|cx| testing::capture_backend(&host, cx));
     let shutdown = visual
@@ -599,10 +591,7 @@ fn a_click_outside_the_system_menu_dismisses_it(cx: &mut TestAppContext) {
     let outside = if popup.origin.y > px(60.) || popup.origin.x > px(60.) {
         point(px(4.), px(4.))
     } else {
-        point(
-            popup.origin.x + popup.size.width + px(40.),
-            popup.origin.y,
-        )
+        point(popup.origin.x + popup.size.width + px(40.), popup.origin.y)
     };
     assert!(!popup.contains(&outside));
     visual.simulate_mouse_down(outside, MouseButton::Left, Modifiers::default());
@@ -731,17 +720,13 @@ fn the_battery_popup_carries_the_summary_and_every_power_profile(cx: &mut TestAp
         "an unsupported platform says the ceiling is unavailable"
     );
     assert!(
-        visual
-            .debug_bounds("slider-battery-charge-limit")
-            .is_none(),
+        visual.debug_bounds("slider-battery-charge-limit").is_none(),
         "no slider is offered when the platform cannot write a threshold"
     );
 }
 
 #[gpui::test]
-fn clicking_a_power_profile_waits_for_confirmation_and_sends_the_switch(
-    cx: &mut TestAppContext,
-) {
+fn clicking_a_power_profile_waits_for_confirmation_and_sends_the_switch(cx: &mut TestAppContext) {
     let (_fixture, host, _view, mut visual, _window) = panel(cx, Panel::Battery);
     host.update(cx, |host, cx| {
         host.system.battery = Some(0.42);
@@ -819,17 +804,13 @@ fn clicking_a_power_profile_waits_for_confirmation_and_sends_the_switch(
         "the settled switch paints its check badge"
     );
     assert!(
-        visual
-            .debug_bounds("battery-profile-spinner")
-            .is_none(),
+        visual.debug_bounds("battery-profile-spinner").is_none(),
         "the pending ring gives way to the completion burst"
     );
 }
 
 #[gpui::test]
-fn a_supported_charge_ceiling_paints_the_slider_and_writes_the_threshold(
-    cx: &mut TestAppContext,
-) {
+fn a_supported_charge_ceiling_paints_the_slider_and_writes_the_threshold(cx: &mut TestAppContext) {
     let (_fixture, host, view, mut visual, _window) = panel(cx, Panel::Battery);
     host.update(cx, |host, cx| {
         host.system.battery = Some(0.42);
@@ -1391,6 +1372,105 @@ fn a_tray_menu_click_opens_the_popup_under_that_icon(cx: &mut TestAppContext) {
         // back when the centre would leave the popup clipped by an edge.
         assert_eq!(f32::from(popup.origin.x), 400. - 260. / 2.);
         assert_eq!(f32::from(popup.origin.y), 24. + 8.);
+    });
+}
+
+#[gpui::test]
+fn a_crowded_tray_folds_the_rest_behind_the_overflow_arrow(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    cx.update(super::bind_keys);
+    let host = cx
+        .update(|cx| testing::test_host(cx, fixture.catalog.clone(), fixture.environment.clone()));
+    let items: Vec<crate::services::TrayItem> = (0..8)
+        .map(|index| crate::services::TrayItem {
+            id: format!("slot-{index}"),
+            owner: ":1.2".into(),
+            path: format!("/Item{index}"),
+            title: format!("Item {index}"),
+            icon_name: String::new(),
+            icon_png: None,
+            status: if index == 7 { "Passive" } else { "Active" }.into(),
+            menu_path: None,
+            item_is_menu: index % 2 == 0,
+        })
+        .collect();
+    cx.update(|cx| {
+        host.update(cx, |host, _| {
+            host.tray = Arc::new(items);
+        });
+    });
+    let state = cx.update(|cx| testing::snapshot(&host, cx));
+    let bar = cx.add_window(|window, cx| {
+        window.resize(gpui::size(px(900.), px(24.)));
+        super::ShellView::new(host.clone(), super::Surface::Bar, "test".into(), state, cx)
+    });
+    let mut bar_visual = VisualTestContext::from_window(*bar, cx);
+    bar_visual.update(|window, _| window.refresh());
+    bar_visual.run_until_parked();
+    for index in 0..5 {
+        let selector: &'static str = Box::leak(format!("tray-slot-{index}").into_boxed_str());
+        bar_visual
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("tray icon {index} stays in the bar"));
+    }
+    assert!(
+        bar_visual.debug_bounds("tray-slot-5").is_none(),
+        "the sixth status item folds behind the arrow"
+    );
+    let arrow = bar_visual
+        .debug_bounds("tray-overflow")
+        .expect("the fold arrow is painted once the tray is longer than the bar allows");
+    let first_icon = bar_visual
+        .debug_bounds("tray-slot-0")
+        .expect("the first tray icon stays in the bar");
+    assert!(
+        arrow.right() <= first_icon.left() + px(1.),
+        "the fold arrow leads the tray group: {:?} vs {:?}",
+        arrow,
+        first_icon
+    );
+    bar_visual.simulate_click(arrow.center(), Modifiers::default());
+    bar_visual.run_until_parked();
+    host.read_with(cx, |host, _| {
+        assert!(
+            host.tray_expanded,
+            "the arrow unfolds the hidden tail in place"
+        );
+        assert_eq!(host.panel, None, "unfolding never opens a popup");
+    });
+    // The bar keeps its snapshot, so a fresh window proves the unfolded row
+    // the rest of the session paints.
+    let expanded_state = cx.update(|cx| testing::snapshot(&host, cx));
+    let expanded_bar = cx.add_window(|window, cx| {
+        window.resize(gpui::size(px(900.), px(24.)));
+        super::ShellView::new(
+            host.clone(),
+            super::Surface::Bar,
+            "test".into(),
+            expanded_state,
+            cx,
+        )
+    });
+    let mut expanded_visual = VisualTestContext::from_window(*expanded_bar, cx);
+    expanded_visual.update(|window, _| window.refresh());
+    expanded_visual.run_until_parked();
+    for index in 5..7 {
+        let selector: &'static str = Box::leak(format!("tray-slot-{index}").into_boxed_str());
+        expanded_visual
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("icon {index} unfolds inside the bar"));
+    }
+    assert!(
+        expanded_visual.debug_bounds("tray-slot-7").is_none(),
+        "a passive status item stays hidden"
+    );
+    let arrow = expanded_visual
+        .debug_bounds("tray-overflow")
+        .expect("the arrow stays while the tail is unfolded");
+    expanded_visual.simulate_click(arrow.center(), Modifiers::default());
+    expanded_visual.run_until_parked();
+    host.read_with(cx, |host, _| {
+        assert!(!host.tray_expanded, "the second click folds the tail again");
     });
 }
 
@@ -2385,7 +2465,12 @@ fn shift_enter_copies_and_keeps_the_clipboard_open(cx: &mut TestAppContext) {
     let (_fixture, host, _view, mut visual, _window) = panel(cx, Panel::Spotlight);
     let received = cx.update(|cx| testing::capture_service(&host, cx));
     host.update(cx, |host, cx| {
-        host.history = Arc::new(vec![clipboard_entry("text:one", HistoryKind::Text, "one", 1)]);
+        host.history = Arc::new(vec![clipboard_entry(
+            "text:one",
+            HistoryKind::Text,
+            "one",
+            1,
+        )]);
         host.clipboard_available = true;
         host.changed(cx);
     });
@@ -2478,7 +2563,12 @@ fn the_clipboard_layout_chip_flips_the_columns(cx: &mut TestAppContext) {
     use crate::services::HistoryKind;
     let (_fixture, host, _view, mut visual, _window) = panel(cx, Panel::Spotlight);
     host.update(cx, |host, cx| {
-        host.history = Arc::new(vec![clipboard_entry("text:one", HistoryKind::Text, "one", 1)]);
+        host.history = Arc::new(vec![clipboard_entry(
+            "text:one",
+            HistoryKind::Text,
+            "one",
+            1,
+        )]);
         host.clipboard_available = true;
         host.changed(cx);
     });
@@ -2675,7 +2765,12 @@ fn alt_d_flips_the_clipboard_layout(cx: &mut TestAppContext) {
     use crate::services::HistoryKind;
     let (_fixture, host, _view, mut visual, _window) = panel(cx, Panel::Spotlight);
     host.update(cx, |host, cx| {
-        host.history = Arc::new(vec![clipboard_entry("text:one", HistoryKind::Text, "one", 1)]);
+        host.history = Arc::new(vec![clipboard_entry(
+            "text:one",
+            HistoryKind::Text,
+            "one",
+            1,
+        )]);
         host.clipboard_available = true;
         host.changed(cx);
     });
@@ -2880,7 +2975,12 @@ fn ctrl_b_opens_a_dynamic_action_card_for_the_selection(cx: &mut TestAppContext)
     use crate::services::HistoryKind;
     let (_fixture, host, view, mut visual, _window) = panel(cx, Panel::Spotlight);
     host.update(cx, |host, cx| {
-        host.history = Arc::new(vec![clipboard_entry("text:one", HistoryKind::Text, "one", 1)]);
+        host.history = Arc::new(vec![clipboard_entry(
+            "text:one",
+            HistoryKind::Text,
+            "one",
+            1,
+        )]);
         host.clipboard_available = true;
         host.changed(cx);
     });
@@ -2996,7 +3096,12 @@ fn the_action_card_runs_the_clicked_row(cx: &mut TestAppContext) {
     use crate::services::HistoryKind;
     let (_fixture, host, view, mut visual, _window) = panel(cx, Panel::Spotlight);
     host.update(cx, |host, cx| {
-        host.history = Arc::new(vec![clipboard_entry("text:one", HistoryKind::Text, "one", 1)]);
+        host.history = Arc::new(vec![clipboard_entry(
+            "text:one",
+            HistoryKind::Text,
+            "one",
+            1,
+        )]);
         host.clipboard_available = true;
         host.changed(cx);
     });
@@ -3323,9 +3428,7 @@ fn right_clicking_a_launchpad_tile_keeps_the_launchpad_closeable(cx: &mut TestAp
 fn mode_shortcuts_and_tab_walk_every_page_including_commands(cx: &mut TestAppContext) {
     let (_fixture, _host, view, mut visual, _window) = panel(cx, Panel::Spotlight);
     visual.run_until_parked();
-    let mode = |visual: &mut VisualTestContext| {
-        view.read_with(visual, |view, _| view.palette.mode)
-    };
+    let mode = |visual: &mut VisualTestContext| view.read_with(visual, |view, _| view.palette.mode);
 
     visual.simulate_keystrokes("ctrl-1");
     visual.run_until_parked();
@@ -3345,7 +3448,11 @@ fn mode_shortcuts_and_tab_walk_every_page_including_commands(cx: &mut TestAppCon
 
     visual.simulate_keystrokes("tab");
     visual.run_until_parked();
-    assert_eq!(mode(&mut visual), Mode::Apps, "Tab wraps after the wallpapers");
+    assert_eq!(
+        mode(&mut visual),
+        Mode::Apps,
+        "Tab wraps after the wallpapers"
+    );
     visual.simulate_keystrokes("shift-tab");
     visual.run_until_parked();
     assert_eq!(
@@ -3418,7 +3525,11 @@ fn file_rows_render_and_enter_opens_while_ctrl_enter_reveals(cx: &mut TestAppCon
             opened = Some(path);
         }
     }
-    assert_eq!(opened.as_deref(), Some(notes.as_path()), "Enter opens the row");
+    assert_eq!(
+        opened.as_deref(),
+        Some(notes.as_path()),
+        "Enter opens the row"
+    );
 
     // Ctrl+Enter opens the containing folder instead.
     let (_fixture, host, _view, mut visual, _window) = panel(cx, Panel::Spotlight);
@@ -3455,9 +3566,7 @@ fn file_rows_render_and_enter_opens_while_ctrl_enter_reveals(cx: &mut TestAppCon
 }
 
 #[gpui::test]
-fn the_wallpaper_gallery_marks_the_current_image_and_clicking_applies_one(
-    cx: &mut TestAppContext,
-) {
+fn the_wallpaper_gallery_marks_the_current_image_and_clicking_applies_one(cx: &mut TestAppContext) {
     use crate::wallpapers::WallpaperEntry;
     let (_fixture, host, view, mut visual, _window) = panel(cx, Panel::Spotlight);
     let current = std::path::PathBuf::from("/home/test/Pictures/current.png");
@@ -3530,13 +3639,7 @@ fn open_auth_with(
     WindowHandle<ShellView>,
 ) {
     let (fixture, host, _view, _visual, _window) = panel(cx, Panel::Spotlight);
-    cx.update(|cx| {
-        testing::service_event(
-            &host,
-            crate::services::Event::AuthRequest(request),
-            cx,
-        )
-    });
+    cx.update(|cx| testing::service_event(&host, crate::services::Event::AuthRequest(request), cx));
     let window = cx.update(|cx| testing::auth_window(&host, cx));
     let mut visual = VisualTestContext::from_window(window.into(), cx);
     visual.update(|window, _| {
@@ -3567,7 +3670,11 @@ fn card_height(visual: &mut VisualTestContext) -> f32 {
         .into()
 }
 
-fn assert_card_matches_glass(host: &Entity<Host>, visual: &mut VisualTestContext, cx: &mut TestAppContext) {
+fn assert_card_matches_glass(
+    host: &Entity<Host>,
+    visual: &mut VisualTestContext,
+    cx: &mut TestAppContext,
+) {
     let card = visual.debug_bounds("auth-card").expect("auth card");
     let viewport_width = visual.update(|window, _| f32::from(window.viewport_size().width));
     let state = cx.update(|cx| testing::snapshot(host, cx));
@@ -3627,10 +3734,7 @@ fn a_polkit_request_opens_the_modal_card_over_the_open_panel(cx: &mut TestAppCon
     );
 
     host.read_with(cx, |host, _| {
-        assert!(
-            host.auth.is_some(),
-            "the dialog owns the pending request"
-        );
+        assert!(host.auth.is_some(), "the dialog owns the pending request");
         assert_eq!(
             host.auth_window.map(|window| window.window_id()),
             Some(window.window_id())
@@ -3649,9 +3753,7 @@ fn the_secure_field_keeps_the_real_secret_and_enter_submits_it(cx: &mut TestAppC
     let service = cx.update(|cx| testing::capture_service(&host, cx));
     visual.run_until_parked();
 
-    let input = window
-        .update(cx, |view, _, _| view.input.clone())
-        .unwrap();
+    let input = window.update(cx, |view, _, _| view.input.clone()).unwrap();
     visual.simulate_input("hunter2");
     visual.run_until_parked();
     input.read_with(cx, |input, _| {
@@ -3739,12 +3841,10 @@ fn a_closed_request_dismisses_only_the_dialog(cx: &mut TestAppContext) {
         assert!(host.auth_window.is_none());
         assert_eq!(host.panel, Some(Panel::Spotlight));
     });
-    assert!(
-        !cx.read(|cx| cx
-            .windows()
-            .iter()
-            .any(|handle| handle.window_id() == window.window_id()))
-    );
+    assert!(!cx.read(|cx| cx
+        .windows()
+        .iter()
+        .any(|handle| handle.window_id() == window.window_id())));
 }
 
 #[gpui::test]
@@ -3800,7 +3900,10 @@ fn a_window_manager_close_cancels_the_pending_request(cx: &mut TestAppContext) {
     );
     visual.run_until_parked();
 
-    match service.try_recv().expect("a platform close cancels the request") {
+    match service
+        .try_recv()
+        .expect("a platform close cancels the request")
+    {
         crate::services::Command::AuthCancel { cookie } => assert_eq!(cookie, "cookie-1"),
         other => panic!("unexpected command: {other:?}"),
     }
@@ -4119,7 +4222,8 @@ fn file_type_tags_toggle_with_alt_letters_and_clear_on_mode_switch(cx: &mut Test
         visual.simulate_keystrokes(keys);
         visual.run_until_parked();
         assert!(
-            view.read_with(&visual, |view, _| view.palette_file_filter).is_none(),
+            view.read_with(&visual, |view, _| view.palette_file_filter)
+                .is_none(),
             "a second {keys} clears the tag"
         );
     }
@@ -4137,7 +4241,8 @@ fn file_type_tags_toggle_with_alt_letters_and_clear_on_mode_switch(cx: &mut Test
     visual.simulate_keystrokes("ctrl-4");
     visual.run_until_parked();
     assert!(
-        view.read_with(&visual, |view, _| view.palette_file_filter).is_none(),
+        view.read_with(&visual, |view, _| view.palette_file_filter)
+            .is_none(),
         "switching modes resets the file type tag"
     );
 }
@@ -4236,9 +4341,7 @@ fn right_clicking_a_hover_preview_swaps_it_for_the_action_menu(cx: &mut TestAppC
 }
 
 #[gpui::test]
-fn the_dock_click_menu_lists_actions_and_recent_paths_without_previews(
-    cx: &mut TestAppContext,
-) {
+fn the_dock_click_menu_lists_actions_and_recent_paths_without_previews(cx: &mut TestAppContext) {
     let fixture = Fixture::with_apps(&[("alpha", "Alpha", "")]);
     // The recent list is read when the menu opens: write the freedesktop list
     // into this fixture's data home before opening it.
@@ -4313,16 +4416,11 @@ fn the_dock_click_menu_lists_actions_and_recent_paths_without_previews(
 }
 
 #[gpui::test]
-fn minimized_dock_windows_preview_a_placeholder_and_close_from_the_menu(
-    cx: &mut TestAppContext,
-) {
+fn minimized_dock_windows_preview_a_placeholder_and_close_from_the_menu(cx: &mut TestAppContext) {
     let mut minimized = dock_window(1, "alpha", "Alpha window");
     minimized.is_minimized = true;
-    let (_fixture, _host, _view, mut visual, _window) = preview_with_apps_and_windows(
-        cx,
-        &[("alpha", "Alpha", "")],
-        vec![minimized.clone()],
-    );
+    let (_fixture, _host, _view, mut visual, _window) =
+        preview_with_apps_and_windows(cx, &[("alpha", "Alpha", "")], vec![minimized.clone()]);
     assert!(
         visual.debug_bounds("dock-card-placeholder-1").is_some(),
         "a minimized window previews the app-icon placeholder"
@@ -4425,9 +4523,8 @@ fn a_thumbnail_frame_replaces_the_card_placeholder(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn open_with_and_info_cards_inset_their_content(cx: &mut TestAppContext) {
-    let path = std::path::PathBuf::from(
-        "/home/示例目录/一个非常非常长的文件名用于测试换行显示.txt",
-    );
+    let path =
+        std::path::PathBuf::from("/home/示例目录/一个非常非常长的文件名用于测试换行显示.txt");
     let apps = vec![
         crate::app::OpenWithApp {
             name: "Alpha".into(),
@@ -4545,13 +4642,7 @@ fn the_app_chooser_list_scrolls(cx: &mut TestAppContext) {
             icon: None,
         })
         .collect();
-    let (_fixture, _host, view, mut visual, _window) = panel(
-        cx,
-        Panel::OpenWith {
-            path,
-            apps,
-        },
-    );
+    let (_fixture, _host, view, mut visual, _window) = panel(cx, Panel::OpenWith { path, apps });
     let list = visual
         .debug_bounds("open-with-list")
         .expect("the chooser list is painted");
@@ -4617,14 +4708,9 @@ fn the_open_with_chooser_searches_every_installed_app(cx: &mut TestAppContext) {
     }
     visual.simulate_input("bet");
     visual.run_until_parked();
-    assert_eq!(
-        view.read_with(&visual, |view, _| view.query.clone()),
-        "bet"
-    );
+    assert_eq!(view.read_with(&visual, |view, _| view.query.clone()), "bet");
     assert!(
-        visual
-            .debug_bounds("open-with-/tmp/Beta.desktop")
-            .is_some(),
+        visual.debug_bounds("open-with-/tmp/Beta.desktop").is_some(),
         "the matching application stays visible"
     );
     for (name, selector) in [

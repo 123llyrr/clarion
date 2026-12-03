@@ -341,6 +341,11 @@ pub(super) struct DockGeometry {
     pub trash_start: f32,
 }
 
+/// The overflow badge steps aside slowly enough to read as a hand-off to the
+/// drawer: the shared response frequency settles this fade in about a fifth of
+/// a second, which is far too quick next to the drawer's own zoom.
+const BADGE_FADE_FREQUENCY: f64 = 6.5;
+
 /// Local to the Dock view: pointer packets never rebuild the top bar, catalog,
 /// or other outputs. The next render consumes the most recent packet once.
 pub(super) struct DockViewMotion {
@@ -360,6 +365,10 @@ pub(super) struct DockViewMotion {
     pub(super) last_strength: f32,
     /// The geometry of the last rendered row.
     pub(super) geometry: DockGeometry,
+    /// The overflow tile's count badge, which fades out while its drawer is
+    /// open and comes back once the drawer has folded away.
+    pub(super) overflow_badge: crate::dock_motion::Motion,
+    pub(super) overflow_badge_target: f32,
     /// The pending press, if the pointer is still down on a tile.
     pub(super) press: Option<DockPress>,
     /// The pinned application being dragged.
@@ -602,6 +611,8 @@ impl DockViewMotion {
                 tray_cross_end: 0.,
                 trash_start: 0.,
             },
+            overflow_badge: crate::dock_motion::Motion::with_frequency(1., BADGE_FADE_FREQUENCY),
+            overflow_badge_target: 1.,
             press: None,
             drag: None,
             folder_press: None,
@@ -970,6 +981,8 @@ pub(super) struct DockDrawerMotion {
     pub(super) reorder_y: std::collections::HashMap<String, crate::dock_motion::Motion>,
     /// Whether the pointer hovered a tile on the last rendered frame.
     pub(super) hovered: bool,
+    /// When this drawer window first painted, so the tiles can grow in.
+    pub(super) appeared_at: Option<std::time::Instant>,
 }
 
 impl DockDrawerMotion {
@@ -987,6 +1000,7 @@ impl DockDrawerMotion {
             reorder_x: std::collections::HashMap::new(),
             reorder_y: std::collections::HashMap::new(),
             hovered: false,
+            appeared_at: None,
         }
     }
     /// Record a press on a drawer tile. Only pinned applications reorder, the
@@ -1263,11 +1277,29 @@ impl ShellView {
         );
         // The overflow tile folds only pinned applications, so the drawer never
         // hides a recent or running app behind the pinned group.
-        let (pinned, running, recent) = crate::app::dock_app_counts(apps);
-        metrics.restrict_overflow(pinned, running, recent);
+        let (pinned_running, pinned_idle, running, recent) = crate::app::dock_app_counts(apps);
+        metrics.restrict_overflow(pinned_running, pinned_idle, running, recent);
         let raw_now = self.dock_motion.epoch.elapsed();
         let cold_frame = self.dock_motion.cold_frame(raw_now);
         let now = self.dock_motion.animation_now(raw_now);
+        // The drawer is the visible form of the hidden applications, so its
+        // tile's count badge steps aside for it and returns after it folds.
+        let drawer_open = matches!(host.panel, Some(Panel::DockOverflow { .. }))
+            && host.panel_output.as_deref() == Some(self.output.as_str());
+        let badge_target = if drawer_open { 0. } else { 1. };
+        if self.dock_motion.overflow_badge_target != badge_target {
+            let reduced = host.prefs.reduce_motion;
+            self.dock_motion.overflow_badge_target = badge_target;
+            if reduced {
+                self.dock_motion.overflow_badge.snap(badge_target);
+            } else {
+                self.dock_motion.overflow_badge.retarget(badge_target, now);
+            }
+        }
+        let badge_sample = self.dock_motion.overflow_badge.sample(now);
+        if badge_sample.active {
+            window.request_animation_frame();
+        }
         if !cx.has_active_drag() {
             if self.dock_drag_seen {
                 // An external drag ends in FileDropEvent::Exited, which carries
@@ -1533,19 +1565,17 @@ impl ShellView {
         let slide = frame.slide;
         let launcher_offset = frame.launcher_offset;
         let now = frame.now;
+        let badge_alpha = self
+            .dock_motion
+            .overflow_badge
+            .sample(now)
+            .value
+            .clamp(0., 1.);
         let mut extra_active = false;
         let mut content = div().absolute().inset_0();
-        // The pinned applications that did not fit the row wait in the overflow
-        // tile. Running and recent apps are never folded, so the list skips the
-        // visible pinned prefix and stops before the non-pinned tail.
-        let hidden: Vec<String> = host
-            .dock_apps_ref()
-            .iter()
-            .filter(|app| app.pinned)
-            .skip(metrics.visible_pinned)
-            .take(metrics.hidden_apps)
-            .map(|app| app.id.clone())
-            .collect();
+        // The applications that did not fit the row wait in the overflow tile.
+        // Open applications keep the row, so the drawer holds the closed ones.
+        let hidden: Vec<String> = crate::app::dock_hidden_apps(host.dock_apps_ref(), &metrics);
         // The in-flight arrangement replaces the pinned group only. Borrow the
         // snapshot row for the common path; only a drag allocates a copy.
         let apps: std::borrow::Cow<'_, [DockApp]> = if let Some(drag) = &self.dock_motion.drag {
@@ -1978,6 +2008,7 @@ impl ShellView {
                             .right(px(-badge_inset))
                             .w(px(badge))
                             .h(px(badge))
+                            .opacity(badge_alpha)
                             .flex()
                             .items_center()
                             .justify_center()
@@ -2016,7 +2047,9 @@ impl ShellView {
                 let h = self.host.clone();
                 let ids = hidden.clone();
                 let surface_output = self.output.clone();
-                let icon_size = slot.size.round() as u16;
+                // Resting size: the pointer is on the tile while the drawer opens,
+                // and its magnified slot would oversize every drawer tile.
+                let icon_size = metrics.icon_size.round() as u16;
                 tile = tile
                     .on_click(move |_, _, cx| {
                         h.update(cx, |h, cx| {

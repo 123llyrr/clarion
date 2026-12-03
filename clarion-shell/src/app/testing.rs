@@ -40,6 +40,7 @@ pub(crate) fn test_host(
         wallpaper_batches: Default::default(),
         notifications: Arc::new(Vec::new()),
         tray: Arc::new(Vec::new()),
+        tray_expanded: false,
         history: Arc::new(Vec::new()),
         clipboard_available: false,
         clipboard_paused: false,
@@ -134,7 +135,9 @@ pub(crate) fn open_hover_panel(
         host.dock_hover_popup = matches!(panel, Panel::Dock(_));
         host.open(panel, cx)
     });
-    host.read(cx).popup.expect("test hover panel was not created")
+    host.read(cx)
+        .popup
+        .expect("test hover panel was not created")
 }
 
 pub(crate) fn open_folder(
