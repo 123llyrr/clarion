@@ -474,6 +474,18 @@ impl VulkanRenderer {
         self.scratch_textures.lock().unwrap().bytes()
     }
 
+    /// Drop imports whose client buffers are gone. `cache_target` does this
+    /// whenever fresh content arrives, but an idle desktop never imports
+    /// anything, so a closed application used to keep its VkImages (and the
+    /// dmabuf handles behind them) resident until the next window opened.
+    pub(crate) fn prune_import_caches(&mut self) {
+        self.prune_caches();
+        self.target_cache.retain(|_, entry| {
+            entry.dmabuf_owners.retain(|owner| !owner.is_gone());
+            !entry.dmabuf_owners.is_empty()
+        });
+    }
+
     fn prune_caches(&mut self) {
         self.texture_cache
             .borrow_mut()

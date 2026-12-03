@@ -1165,6 +1165,12 @@ impl Tty {
                 }
             }
         }
+        // The import caches only prune themselves when a new buffer arrives, so
+        // the sweep prunes them too: closed applications hand their imported
+        // images back without waiting for the next window.
+        if let Some(native) = self.native_renderer.as_mut() {
+            native.prune_import_caches();
+        }
         if std::env::var_os("CLARION_VRAM_REPORT").is_some() {
             let (count, bytes, own, largest) = crate::render_helpers::vulkan::live_texture_report();
             let largest = largest

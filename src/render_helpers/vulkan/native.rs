@@ -739,6 +739,13 @@ pub struct NativeFrame<'a> {
 }
 
 impl NativeRenderer {
+    /// Hand the imported client textures of closed applications back. The
+    /// sweeper calls this every few frames so an idle desktop does not keep
+    /// them until the next window maps.
+    pub(crate) fn prune_import_caches(&mut self) {
+        self.renderer.prune_import_caches();
+    }
+
     #[cfg(test)]
     pub(crate) fn target_cache_count_for_test(&self) -> usize {
         self.renderer.target_cache.len()
@@ -3813,7 +3820,12 @@ impl NativeFrame<'_> {
             fade_cutoff,
             hdr_transfer: 0.,
             mask_linear: self.mask.as_ref().map_or([0.; 4], |mask| {
-                [mask.matrix[0], mask.matrix[1], mask.matrix[2], mask.matrix[3]]
+                [
+                    mask.matrix[0],
+                    mask.matrix[1],
+                    mask.matrix[2],
+                    mask.matrix[3],
+                ]
             }),
         };
         let disjoint = crate::render_helpers::damage_region::disjoint_damage(damage, dst.size);
@@ -3823,7 +3835,8 @@ impl NativeFrame<'_> {
                 let rect = self.transform.transform_rect_in(rect, &self.size);
                 self.frame.set_clip(Some(rect));
                 if let Some(mask) = &self.mask {
-                    self.frame.draw_quad_masked(texture, &mask.texture, pc, linear)?;
+                    self.frame
+                        .draw_quad_masked(texture, &mask.texture, pc, linear)?;
                 } else {
                     self.frame.draw_quad(texture, pc, linear)?;
                 }
