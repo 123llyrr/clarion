@@ -1548,6 +1548,7 @@ impl ShellView {
         &mut self,
         host: &ViewState,
         frame: &DockFrame,
+        scale: f32,
         p: Palette,
         cx: &mut Context<Self>,
     ) -> (AnyElement, Vec<Bounds<Pixels>>, bool) {
@@ -2190,24 +2191,26 @@ impl ShellView {
                                 .into_any_element()
                         })
                         .unwrap_or_else(|| {
-                            self.icon(
+                            self.dock_icon(
                                 utility_icon(if host.system.trash_full {
                                     "trash-full.png"
                                 } else {
                                     "trash-empty.png"
                                 }),
                                 icon_size,
+                                scale,
                                 p,
                             )
                         })
                 } else {
-                    self.icon(
+                    self.dock_icon(
                         if launcher {
                             utility_icon("launchpad.png")
                         } else {
                             app.and_then(|app| app.icon.clone())
                         },
                         icon_size,
+                        scale,
                         p,
                     )
                 };
@@ -2504,7 +2507,7 @@ impl ShellView {
                         blur_radius: px(14.),
                         spread_radius: px(0.),
                     }]);
-                tile = tile.child(self.icon(app.icon.clone(), icon, p));
+                tile = tile.child(self.dock_icon(app.icon.clone(), icon, scale, p));
                 icon_regions.push(Bounds::new(point(px(x), px(y)), size(px(icon), px(icon))));
                 content = content.child(tile);
             }
@@ -2571,7 +2574,8 @@ impl ShellView {
             return div().size_full().into_any_element();
         }
         let mut frame = self.dock_frame(host, window, cx);
-        let (content, icon_regions, extra_active) = self.dock_slots(host, &frame, p, cx);
+        let (content, icon_regions, extra_active) =
+            self.dock_slots(host, &frame, window.scale_factor(), p, cx);
         frame.active |= extra_active;
         let mut regions = frame.tray_regions.clone();
         regions.extend(icon_regions);

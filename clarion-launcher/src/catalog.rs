@@ -13,7 +13,7 @@ use crate::icons::IconResolver;
 
 pub type CatalogEnvironment = HashMap<String, String>;
 const MAX_DESKTOP_BYTES: u64 = 1024 * 1024;
-const CATALOG_ICON_PIXELS: u32 = 128;
+const CATALOG_ICON_PIXELS: u32 = 256;
 
 /// Stable semantic application groups; presentation belongs to the Shell.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]

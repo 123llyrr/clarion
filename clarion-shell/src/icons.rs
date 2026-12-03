@@ -537,6 +537,82 @@ pub(crate) fn render_svg(bytes: &[u8]) -> Option<Vec<u8>> {
     pixmap.encode_png().ok()
 }
 
+/// Rasterise an SVG at an exact physical size, preserving its aspect ratio.
+/// Dock magnification asks for a different size on every frame, so callers
+/// bucket the target before calling this and cache the resulting image.
+fn render_svg_at(bytes: &[u8], pixels: u32) -> Option<Vec<u8>> {
+    let tree = resvg::usvg::Tree::from_data(bytes, &resvg::usvg::Options::default()).ok()?;
+    let source = tree.size();
+    let longest = source.width().max(source.height());
+    if longest <= 0. {
+        return None;
+    }
+    let scale = pixels as f32 / longest;
+    let width = (source.width() * scale).round().max(1.) as u32;
+    let height = (source.height() * scale).round().max(1.) as u32;
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(width, height)?;
+    let transform = resvg::tiny_skia::Transform::from_scale(scale, scale);
+    resvg::render(&tree, transform, &mut pixmap.as_mut());
+    pixmap.encode_png().ok()
+}
+
+/// Resize a raster icon to the requested physical box with a CPU filter, then
+/// encode it as PNG. The GPU sampler has no mipmaps, so doing the downsample
+/// here keeps Dock icon corners from aliasing.
+fn raster_at(bytes: &[u8], pixels: u32) -> Option<Vec<u8>> {
+    let image = ::image::load_from_memory(bytes).ok()?;
+    let (width, height) = (image.width().max(1), image.height().max(1));
+    let longest = width.max(height);
+    let scale = pixels as f32 / longest as f32;
+    let target_width = (width as f32 * scale).round().max(1.) as u32;
+    let target_height = (height as f32 * scale).round().max(1.) as u32;
+    let resized = image.resize_exact(
+        target_width,
+        target_height,
+        ::image::imageops::FilterType::Lanczos3,
+    );
+    let mut encoded = std::io::Cursor::new(Vec::new());
+    resized
+        .write_to(&mut encoded, ::image::ImageFormat::Png)
+        .ok()?;
+    Some(encoded.into_inner())
+}
+
+/// Quantise a physical icon size so a continuously magnifying Dock reuses one
+/// raster for many animation frames.
+fn dock_pixels(pixels: u32) -> u32 {
+    const BUCKET: u32 = 8;
+    ((pixels.max(1) + BUCKET / 2) / BUCKET * BUCKET).clamp(8, 512)
+}
+
+/// A Dock icon rasterised for its actual physical size and cached as a GPUI
+/// image. Unlike the generic `img(path)` path this does not hand GPUI a fixed
+/// 2x SVG or a 128px PNG to rescale on every magnification frame.
+pub(crate) fn dock_image(path: &Path, physical_px: u32) -> Option<Arc<Image>> {
+    static IMAGES: OnceLock<Mutex<HashMap<String, Arc<Image>>>> = OnceLock::new();
+    let pixels = dock_pixels(physical_px);
+    let key = format!("dock:{}:{pixels}", path.to_string_lossy());
+    let images = IMAGES.get_or_init(Default::default);
+    if let Some(cached) = images.lock().unwrap().get(&key) {
+        return Some(cached.clone());
+    }
+    let png = cached(&key, || {
+        let bytes = std::fs::read(path).ok()?;
+        if is_svg(path) {
+            render_svg_at(&bytes, pixels)
+        } else {
+            raster_at(&bytes, pixels)
+        }
+    })?;
+    let image = Arc::new(Image::from_bytes(ImageFormat::Png, png.as_ref().clone()));
+    let mut images = images.lock().unwrap();
+    if images.len() >= CACHE_LIMIT {
+        images.clear();
+    }
+    images.insert(key, image.clone());
+    Some(image)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -546,6 +622,31 @@ mod tests {
         let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><rect width="24" height="24" fill="#ff0000"/></svg>"##;
         let png = render_svg(svg).expect("resvg renders a plain svg");
         assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+    }
+
+    #[test]
+    fn dock_images_rasterise_to_the_physical_size_and_reuse_the_bucket() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("app.svg");
+        std::fs::write(
+            &path,
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><rect width="24" height="24" fill="#123456"/></svg>"##,
+        )
+        .unwrap();
+        let first = dock_image(&path, 101).expect("the dock rasterises the icon");
+        let second = dock_image(&path, 104).expect("the same bucket is reused");
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "nearby physical sizes share one cache entry"
+        );
+        let decoded = ::image::load_from_memory(&first.bytes)
+            .expect("dock_image emits a PNG")
+            .to_rgba8();
+        assert!(
+            (decoded.width() as i32 - 104).abs() <= 8,
+            "the raster follows the requested physical bucket: {decoded:?}"
+        );
+        assert_eq!(decoded.width(), decoded.height());
     }
 
     #[test]

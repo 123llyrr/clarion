@@ -1354,6 +1354,30 @@ impl ShellView {
                 .into_any_element()
         }
     }
+
+    /// Dock icons are rasterised for the current physical slot before GPUI
+    /// samples them. The generic `img(path)` path leaves a 64px SVG or 128px
+    /// PNG to the atlas sampler, which has no mipmaps and visibly softens or
+    /// aliases the rounded corners during magnification.
+    fn dock_icon(
+        &self,
+        path: Option<PathBuf>,
+        size: f32,
+        scale: f32,
+        p: Palette,
+    ) -> AnyElement {
+        let Some(path) = path else {
+            return self.icon(None, size, p);
+        };
+        let physical = (size * scale).round().max(1.) as u32;
+        match crate::icons::dock_image(&path, physical) {
+            Some(image) => img(image)
+                .size(px(size))
+                .object_fit(ObjectFit::Contain)
+                .into_any_element(),
+            None => self.icon(Some(path), size, p),
+        }
+    }
     fn symbol(&self, name: &str, size: f32, p: Palette) -> AnyElement {
         self.symbol_rotated(name, size, 0., p)
     }
